@@ -209,6 +209,69 @@ class ReAsk(Stage):
         self.assertEqual(ledger.read_text().count('"event": "reserve"'), 2)
 
 
+class OneAttemptPieces(Stage):
+    """The pieces a runner wires together: one call, its check, the bound, the write."""
+
+    def _attempt(self, answer, previous=()):
+        from tailorbird.coder import ask, check
+
+        self.provider = FakeProvider([answer])
+        return check(_brief(), ask(_brief(), self.provider, _settings(), previous))
+
+    def test_ask_makes_exactly_one_call(self) -> None:
+        self._attempt("no blocks here")
+        self.assertEqual(len(self.provider.requests), 1)
+
+    def test_check_names_the_problems_and_writes_nothing(self) -> None:
+        attempt = self._attempt(_block("timer/count.py"))
+        self.assertEqual((attempt.ok, attempt.refused, attempt.problems),
+                         (False, False, ("declared file 'tests/test_count.py' is missing",)))
+        self.assertEqual(self._on_disk(), [])
+
+    def test_a_reask_is_allowed_only_after_a_failed_answer_and_under_the_bound(self) -> None:
+        from tailorbird.coder import MAX_ATTEMPTS, may_reask
+
+        bad, good = self._attempt("no blocks here"), self._attempt(_good())
+        refusal = self._attempt(Response("", Usage(5, 0, 0), stop_reason="refusal"))
+        self.assertEqual(MAX_ATTEMPTS, 2)
+        cases = {"one failed answer": ((bad,), True), "a good answer": ((good,), False),
+                 "a refusal": ((refusal,), False), "the bound is reached": ((bad, bad), False),
+                 "a good second answer": ((bad, good), False)}
+        for name, (attempts, expected) in cases.items():
+            with self.subTest(case=name):
+                self.assertIs(may_reask(attempts), expected)
+
+    def test_ask_refuses_any_call_the_bound_does_not_allow(self) -> None:
+        from tailorbird.coder import CoderError, ask
+
+        bad, good = self._attempt("no blocks here"), self._attempt(_good())
+        refusal = self._attempt(Response("", Usage(5, 0, 0), stop_reason="refusal"))
+        for name, previous in {"past the bound": (bad, bad), "after a good answer": (good,),
+                               "after a refusal": (refusal,)}.items():
+            with self.subTest(case=name):
+                provider = FakeProvider([_good()])
+                with self.assertRaises(CoderError):
+                    ask(_brief(), provider, _settings(), previous)
+                self.assertEqual(provider.requests, [])
+
+    def test_settle_writes_only_when_the_last_answer_passed(self) -> None:
+        from tailorbird.coder import settle
+
+        bad = self._attempt("no blocks here")
+        failed = settle(_brief(), self.workspace, (bad, bad))
+        self.assertEqual((failed.ok, failed.attempts, failed.workspace, failed.written, self._on_disk()),
+                         (False, 2, None, (), []))
+        passed = settle(_brief(), self.workspace, (bad, self._attempt(_good())))
+        self.assertEqual((passed.ok, passed.attempts, passed.written), (True, 2, DECLARED))
+        self.assertEqual(self._on_disk(), ["run1/tests/test_count.py", "run1/timer/count.py"])
+
+    def test_settle_needs_at_least_one_answer(self) -> None:
+        from tailorbird.coder import CoderError, settle
+
+        with self.assertRaises(CoderError):
+            settle(_brief(), self.workspace, ())
+
+
 class RefusedBeforeAnyCall(Stage):
     def _assert_no_call(self, **kwargs):
         from tailorbird.coder import CoderError

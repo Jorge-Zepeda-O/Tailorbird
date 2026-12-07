@@ -24,9 +24,17 @@ class Skeleton(unittest.TestCase):
             self.fail(f"Weaver is not importable: {error}")
         self.assertTrue(callable(getattr(loader, "load_plan", None)))
 
-    def test_no_third_party_dependencies_yet(self) -> None:
+    def test_the_only_third_party_dependency_is_the_graph_library_pinned_exactly(self) -> None:
+        # A new dependency is a decision, not a side effect: this list changes on purpose.
         project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
-        self.assertEqual(project.get("dependencies", []), [])
+        self.assertEqual(project.get("dependencies", []), ["langgraph==1.2.25"])
+
+    def test_the_constraints_file_pins_every_installed_package_exactly(self) -> None:
+        lines = (ROOT / "constraints.txt").read_text().split()
+        self.assertIn("langgraph==1.2.25", lines)
+        for line in lines:
+            with self.subTest(line=line):
+                self.assertRegex(line, r"^[A-Za-z0-9_.-]+==[A-Za-z0-9_.+!-]+$")
 
 
 if __name__ == "__main__":

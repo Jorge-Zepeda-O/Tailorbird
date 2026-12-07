@@ -4,6 +4,9 @@ One node is one call. The answer is checked for structure only: which files it
 holds, and where they would land. Nothing in it is run. If a check fails, the
 model is asked once more, with every failing item named. Files are written only
 when every check passes, and only into a folder that did not exist before.
+
+The stage comes in pieces a runner can wire: `check_start`, `ask`, `check`,
+`may_reask` and `settle`. `run_coder` is those pieces in a plain loop.
 """
 
 from __future__ import annotations
@@ -67,31 +70,32 @@ class _Block:
     closed: bool
 
 
+@dataclass(frozen=True)
+class Attempt:
+    """One answer and the verdict of its structural check."""
+
+    response: Response
+    problems: tuple[str, ...]
+    refused: bool
+    blocks: tuple[_Block, ...]
+
+    @property
+    def ok(self) -> bool:
+        return not self.problems
+
+
 def run_coder(brief: Brief, provider: Provider, workspace: Path, settings: CoderSettings) -> CoderResult:
     """Ask for the node's files, check them, and write them into a new `workspace`."""
+    check_start(brief, workspace)
+    attempts: tuple[Attempt, ...] = ()
+    while not attempts or may_reask(attempts):
+        attempts += (check(brief, ask(brief, provider, settings, attempts)),)
+    return settle(brief, workspace, attempts)
+
+
+def check_start(brief: Brief, workspace: Path) -> None:
+    """Refuse a run that could not end well, before any model is asked."""
     workspace = Path(workspace)
-    _refuse_before_asking(brief, workspace)
-    prompt = brief.as_text()
-    responses: list[Response] = []
-    problems: tuple[str, ...] = ()
-    blocks: list[_Block] = []
-    while len(responses) < MAX_ATTEMPTS:
-        response = provider.complete(Request(
-            model=settings.model, system=SYSTEM, prompt=prompt, max_tokens=settings.max_tokens,
-            thinking_budget=settings.thinking_budget, timeout_s=settings.timeout_s))
-        responses.append(response)
-        if response.stop_reason == "refusal":
-            return _result(responses, ("the model refused the request",), refused=True)
-        blocks = _parse(response.text)
-        problems = _problems(blocks, brief.files, response)
-        if not problems:
-            _write(workspace, brief.files, blocks)
-            return _result(responses, (), workspace=workspace, written=brief.files)
-        prompt = _reask(brief, response.text, problems)
-    return _result(responses, problems)
-
-
-def _refuse_before_asking(brief: Brief, workspace: Path) -> None:
     if not brief.files:
         raise CoderError(f"node {brief.id} declares no files, so no answer could be checked")
     if workspace.exists():
@@ -99,6 +103,47 @@ def _refuse_before_asking(brief: Brief, workspace: Path) -> None:
     for folder in workspace.resolve().parents:
         if (folder / ".git").exists():
             raise CoderError(f"workspace {workspace} would sit inside the repository at {folder}")
+
+
+def may_reask(attempts: tuple[Attempt, ...]) -> bool:
+    """The bound on the re-ask: only after a failed answer, never after a refusal."""
+    last = attempts[-1]
+    return not last.ok and not last.refused and len(attempts) < MAX_ATTEMPTS
+
+
+def ask(brief: Brief, provider: Provider, settings: CoderSettings,
+        previous: tuple[Attempt, ...] = ()) -> Response:
+    """Exactly one call: the brief, or the re-ask that names what failed in the last answer."""
+    if previous and not may_reask(previous):
+        raise CoderError(f"node {brief.id} may not be asked again after {len(previous)} answer(s)")
+    prompt = _reask(brief, previous[-1]) if previous else brief.as_text()
+    return provider.complete(Request(
+        model=settings.model, system=SYSTEM, prompt=prompt, max_tokens=settings.max_tokens,
+        thinking_budget=settings.thinking_budget, timeout_s=settings.timeout_s))
+
+
+def check(brief: Brief, response: Response) -> Attempt:
+    """The structural verdict on one answer. Nothing is written and nothing is run."""
+    if response.stop_reason == "refusal":
+        return Attempt(response, ("the model refused the request",), refused=True, blocks=())
+    blocks = _parse(response.text)
+    return Attempt(response, _problems(blocks, brief.files, response), refused=False, blocks=tuple(blocks))
+
+
+def settle(brief: Brief, workspace: Path, attempts: tuple[Attempt, ...]) -> CoderResult:
+    """Close the stage: the files are written only when the last answer passed its check."""
+    if not attempts:
+        raise CoderError(f"node {brief.id} has no answer to settle")
+    workspace = Path(workspace)
+    last = attempts[-1]
+    if last.ok:
+        _write(workspace, brief.files, last.blocks)
+    usage = Usage(sum(a.response.usage.input_tokens for a in attempts),
+                  sum(a.response.usage.output_tokens for a in attempts),
+                  sum(a.response.usage.thinking_tokens for a in attempts))
+    return CoderResult(ok=last.ok, refused=last.refused, attempts=len(attempts), problems=last.problems,
+                       written=brief.files if last.ok else (), workspace=workspace if last.ok else None,
+                       usage=usage, answers=tuple(a.response.text for a in attempts))
 
 
 def _parse(text: str) -> list[_Block]:
@@ -156,14 +201,14 @@ def _path_problem(path: str, declared: tuple[str, ...]) -> str | None:
     return None
 
 
-def _reask(brief: Brief, previous: str, problems: tuple[str, ...]) -> str:
-    listed = "\n".join(f"- {problem}" for problem in problems)
-    return (f"{brief.as_text()}\nYOUR PREVIOUS ANSWER:\n{previous}\n\n"
+def _reask(brief: Brief, last: Attempt) -> str:
+    listed = "\n".join(f"- {problem}" for problem in last.problems)
+    return (f"{brief.as_text()}\nYOUR PREVIOUS ANSWER:\n{last.response.text}\n\n"
             f"IT FAILED THESE CHECKS:\n{listed}\n\n"
             f"Answer again with every file in full, fixing exactly these items.")
 
 
-def _write(workspace: Path, declared: tuple[str, ...], blocks: list[_Block]) -> None:
+def _write(workspace: Path, declared: tuple[str, ...], blocks: tuple[_Block, ...]) -> None:
     """Create the workspace and its files. Each file is created, never replaced."""
     content = {block.path: block.content for block in blocks}
     workspace.mkdir(parents=True)
@@ -175,13 +220,3 @@ def _write(workspace: Path, declared: tuple[str, ...], blocks: list[_Block]) -> 
         target.parent.mkdir(parents=True, exist_ok=True)
         with target.open("xb") as handle:
             handle.write(content[path].encode("utf-8"))
-
-
-def _result(responses: list[Response], problems: tuple[str, ...], refused: bool = False,
-            workspace: Path | None = None, written: tuple[str, ...] = ()) -> CoderResult:
-    usage = Usage(sum(r.usage.input_tokens for r in responses),
-                  sum(r.usage.output_tokens for r in responses),
-                  sum(r.usage.thinking_tokens for r in responses))
-    return CoderResult(ok=workspace is not None, refused=refused, attempts=len(responses),
-                       problems=problems, written=written, workspace=workspace, usage=usage,
-                       answers=tuple(r.text for r in responses))
