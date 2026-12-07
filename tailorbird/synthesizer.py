@@ -112,8 +112,7 @@ def _unknown_names(prose: str, known: frozenset[str], plan: Plan) -> tuple[str, 
     for raw in prose.split():
         word = raw.strip(_EDGE_PUNCTUATION)
         looks_like_a_node = word in ids or _shape(word) in id_shapes
-        looks_like_a_file = word in plan_files or any(
-            word.endswith(ending) and len(word) > len(ending) for ending in endings)
+        looks_like_a_file = word in plan_files or any(word.endswith(ending) for ending in endings)
         if word and word not in known and (looks_like_a_node or looks_like_a_file):
             found[word] = None
     return tuple(found)
