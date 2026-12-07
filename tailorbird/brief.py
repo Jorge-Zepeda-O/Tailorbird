@@ -1,0 +1,104 @@
+"""The node brief: one node's spec, gathered from a Weaver plan.
+
+Pure and deterministic. No model is involved: the brief is what a model is later
+asked to interpret, so everything in it comes straight from the plan.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from weaver import Node, Plan
+
+
+class BriefError(ValueError):
+    """The plan cannot yield a brief for the node that was asked for."""
+
+
+@dataclass(frozen=True)
+class Upstream:
+    """A direct dependency: something the node may build on."""
+
+    id: str
+    title: str
+    seam: str
+    status: str
+    files: tuple[str, ...]
+
+    def as_line(self) -> str:
+        files = ", ".join(self.files) if self.files else "none declared"
+        return f"- {self.id} [{self.seam}, {self.status}] {self.title} (files: {files})"
+
+
+@dataclass(frozen=True)
+class Brief:
+    plan_title: str
+    plan_goal: str
+    id: str
+    title: str
+    kind: str
+    notes: str
+    verify: str
+    files: tuple[str, ...]
+    decisions: tuple[str, ...]
+    upstream: tuple[Upstream, ...]
+
+    @property
+    def gaps(self) -> tuple[str, ...]:
+        """What the node leaves unsaid. Reported for later stages; never filled in."""
+        present = {"notes": self.notes, "verify": self.verify, "files": self.files}
+        return tuple(f"no {name}" for name, value in present.items() if not value)
+
+    def as_text(self) -> str:
+        """The brief as plain text, the same for the same plan every time.
+
+        Decision handles are left out: they point into documents the reader of this
+        text cannot open.
+        """
+        header = [f"PLAN: {self.plan_title}"]
+        if self.plan_goal:
+            header.append(f"GOAL: {self.plan_goal}")
+        sections = [
+            "\n".join(header),
+            f"NODE {self.id} ({self.kind}): {self.title}",
+            "SPEC:\n" + (self.notes or "(none given)"),
+            "FILES TO WRITE:\n" + (_bullets(self.files) or "(none declared)"),
+            f"VERIFY: {self.verify or '(none given)'}",
+            "BUILDS ON:\n" + ("\n".join(u.as_line() for u in self.upstream) or "(nothing)"),
+        ]
+        return "\n\n".join(sections) + "\n"
+
+
+def build_brief(plan: Plan, node_id: str) -> Brief:
+    """Gather the brief for one node of an already loaded plan."""
+    node = _find(plan, node_id)
+    if node.kind == "release":
+        raise BriefError(f"node {node_id!r} is a release: it marks a version and has nothing to draft")
+    return Brief(
+        plan_title=plan.title,
+        plan_goal=plan.goal,
+        id=node.id,
+        title=node.title,
+        kind=node.kind,
+        notes=node.notes.strip(),
+        verify=node.verify.strip(),
+        files=node.files,
+        decisions=node.decisions,
+        upstream=tuple(_upstream(plan.node(dep.id), dep.seam) for dep in node.deps),
+    )
+
+
+def _find(plan: Plan, node_id: str) -> Node:
+    try:
+        return plan.node(node_id)
+    except KeyError:
+        known = ", ".join(n.id for n in plan.nodes)
+        raise BriefError(f"no node {node_id!r} in plan {plan.title!r} (it has: {known})") from None
+
+
+def _upstream(node: Node, seam: str) -> Upstream:
+    return Upstream(id=node.id, title=node.title, seam=seam, status=node.status, files=node.files)
+
+
+def _bullets(items: tuple[str, ...]) -> str:
+    return "\n".join(f"- {item}" for item in items)
