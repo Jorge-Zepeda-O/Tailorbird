@@ -63,10 +63,10 @@ class Pipeline(unittest.TestCase):
         self.addCleanup(_clear_tracing_cache)
 
     def _run(self, *answers, node="A1", provider=None, workspace=None):
-        from tailorbird.graph import run_pipeline
+        from tailorbird.graph import run_graph
 
         self.provider = provider or FakeProvider(answers)
-        return run_pipeline(_plan(), node, workspace or self.workspace, self.provider, CODER, SYNTH)
+        return run_graph(_plan(), node, workspace or self.workspace, self.provider, CODER, SYNTH)
 
     def _on_disk(self) -> list[str]:
         return sorted(str(p.relative_to(self.home)) for p in self.home.rglob("*") if p.is_file())

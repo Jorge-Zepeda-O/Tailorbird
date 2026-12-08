@@ -21,11 +21,13 @@ def _probe(switch: str = "none", answers: str = "happy", **environment: str) -> 
     env = {name: value for name, value in os.environ.items() if not name.startswith(FRAMEWORK_PREFIXES)}
     env.update({"PYTHONPATH": str(ROOT), "LANGSMITH_ENDPOINT": NOWHERE, "LANGCHAIN_ENDPOINT": NOWHERE,
                 **environment})
-    done = subprocess.run([sys.executable, str(ROOT / "tests" / "probe_run.py"), switch, answers],
+    done = subprocess.run([sys.executable, str(ROOT / "tests" / "probe_run.py"), switch, answers, "langgraph"],
                           env=env, cwd=ROOT, capture_output=True, text=True, timeout=60)
     if done.returncode:
         raise AssertionError(f"the probe itself failed:\n{done.stderr[-800:]}")
-    return json.loads(done.stdout.strip().splitlines()[-1])
+    found = json.loads(done.stdout.strip().splitlines()[-1])
+    found.pop("framework_modules")  # the graph runner loads the framework; tests/test_pipeline.py counts it
+    return found
 
 
 class QuietRun(unittest.TestCase):

@@ -1,0 +1,68 @@
+"""One node through every stage: brief, coder, gate, summary.
+
+There are two runners. The plain one is a few lines of Python and is the
+default. The other connects the same stages as a LangGraph graph and runs only
+when it is asked for by name; until then, nothing of that framework is loaded.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+from weaver import Plan
+
+from tailorbird.brief import Brief, build_brief
+from tailorbird.coder import CoderResult, CoderSettings, run_coder
+from tailorbird.consequences import Consequences, compute_consequences
+from tailorbird.gate import GateReport, manual_gate
+from tailorbird.provider import Provider
+from tailorbird.synthesizer import Summary, SynthSettings, synthesize
+
+RUNNERS = ("plain", "langgraph")
+
+
+class PipelineError(RuntimeError):
+    """The run cannot start: no model was asked."""
+
+
+@dataclass(frozen=True)
+class PipelineRun:
+    """`gate` and `summary` are set only when the coder's files were written."""
+
+    brief: Brief
+    facts: Consequences
+    coded: CoderResult
+    gate: GateReport | None
+    summary: Summary | None
+
+    @property
+    def ok(self) -> bool:
+        return self.summary is not None
+
+
+def run_pipeline(plan: Plan, node_id: str, workspace: Path, provider: Provider,
+                 coder: CoderSettings, synth: SynthSettings, runner: str = "plain") -> PipelineRun:
+    """Run one node through every stage. Stops after the coder if its files were not written."""
+    if runner not in RUNNERS:
+        raise PipelineError(f"unknown runner {runner!r}; the runners are: {', '.join(RUNNERS)}")
+    run = _run_plain if runner == "plain" else _run_graph
+    return run(plan, node_id, Path(workspace), provider, coder, synth)
+
+
+def _run_plain(plan: Plan, node_id: str, workspace: Path, provider: Provider,
+               coder: CoderSettings, synth: SynthSettings) -> PipelineRun:
+    brief = build_brief(plan, node_id)
+    facts = compute_consequences(plan, node_id)
+    coded = run_coder(brief, provider, workspace, coder)
+    if not coded.ok:
+        return PipelineRun(brief, facts, coded, None, None)
+    gate = manual_gate(plan, node_id, workspace)
+    return PipelineRun(brief, facts, coded, gate, synthesize(plan, brief, coded, gate, facts, provider, synth))
+
+
+def _run_graph(plan: Plan, node_id: str, workspace: Path, provider: Provider,
+               coder: CoderSettings, synth: SynthSettings) -> PipelineRun:
+    from tailorbird.graph import run_graph  # loaded only here, so a plain run never loads the framework
+
+    return run_graph(plan, node_id, workspace, provider, coder, synth)

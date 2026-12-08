@@ -1,4 +1,7 @@
-"""The pipeline as a graph: brief, coder, check, write, gate, summary.
+"""The pipeline as a LangGraph graph: brief, coder, check, write, gate, summary.
+
+This is the opt-in runner; `tailorbird.pipeline` loads this module only when
+it is asked for by name.
 
 The graph only connects the stages; each stage is a plain function that works
 without it. The one loop is the coder's re-ask, and its bound is the coder's own
@@ -9,7 +12,6 @@ provider counts each pass. No model class of the graph framework is used.
 from __future__ import annotations
 
 import contextvars
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, TypedDict
 
@@ -23,6 +25,7 @@ from tailorbird.coder import (MAX_ATTEMPTS, Attempt, CoderResult, CoderSettings,
                               may_reask, settle)
 from tailorbird.consequences import Consequences, compute_consequences
 from tailorbird.gate import GateReport, manual_gate
+from tailorbird.pipeline import PipelineError, PipelineRun
 from tailorbird.provider import Provider, Response
 from tailorbird.synthesizer import Summary, SynthSettings, synthesize
 
@@ -30,25 +33,6 @@ from tailorbird.synthesizer import Summary, SynthSettings, synthesize
 # brief, write, gate and summary run once; coder and check run once per attempt. One step to spare,
 # because the graph framework stops a run that reaches its limit, not one that passes it.
 STEP_LIMIT = 4 + 2 * MAX_ATTEMPTS + 1
-
-
-class PipelineError(RuntimeError):
-    """The run cannot start: no model was asked."""
-
-
-@dataclass(frozen=True)
-class PipelineRun:
-    """`gate` and `summary` are set only when the coder's files were written."""
-
-    brief: Brief
-    facts: Consequences
-    coded: CoderResult
-    gate: GateReport | None
-    summary: Summary | None
-
-    @property
-    def ok(self) -> bool:
-        return self.summary is not None
 
 
 class _State(TypedDict, total=False):
@@ -64,8 +48,8 @@ class _State(TypedDict, total=False):
     summary: Summary
 
 
-def run_pipeline(plan: Plan, node_id: str, workspace: Path, provider: Provider,
-                 coder: CoderSettings, synth: SynthSettings) -> PipelineRun:
+def run_graph(plan: Plan, node_id: str, workspace: Path, provider: Provider,
+              coder: CoderSettings, synth: SynthSettings) -> PipelineRun:
     """Run one node through every stage. Stops after the coder if its files were not written.
 
     The graph runs sealed off from its surroundings. It starts in an empty
@@ -85,7 +69,7 @@ def run_pipeline(plan: Plan, node_id: str, workspace: Path, provider: Provider,
 
 
 def build_pipeline(provider: Provider, coder: CoderSettings, synth: SynthSettings):
-    """The compiled graph. It keeps no checkpoint and retries nothing. Run it through `run_pipeline`.
+    """The compiled graph. It keeps no checkpoint and retries nothing. Run it through `run_graph`.
 
     The graph framework can send every node's input and output to a tracing
     service when the environment switches that on, so no graph is built then.

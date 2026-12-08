@@ -14,14 +14,14 @@ Tailorbird takes one node of a Weaver plan and has a language model draft the co
 
 Python 3.11 or newer. Tailorbird reads plans through Weaver's loader, so Weaver's source folder must be on the interpreter's path, for example through a `.pth` file in the virtual environment.
 
-The stages are connected by a LangGraph graph. LangGraph is the only third-party dependency; `constraints.txt` pins it and everything it brings along.
+The stages are run by a plain loop. A second runner connects the same stages as a LangGraph graph; it runs only when asked for by name, and nothing of LangGraph is loaded until then. LangGraph is the only third-party dependency; `constraints.txt` pins it and everything it brings along.
 
 ```
 python -m pip install -r constraints.txt
 python -m unittest discover -s tests
 ```
 
-LangGraph can send each step's input and output to a tracing service when the environment switches that on. Tailorbird refuses to run while it is on.
+LangGraph can send each step's input and output to a tracing service when the environment switches that on. The graph runner refuses to run while it is on, and seals each run off from the code that calls it.
 
 ## How it is written
 
