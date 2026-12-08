@@ -8,20 +8,28 @@ provider counts each pass. No model class of the graph framework is used.
 
 from __future__ import annotations
 
+import contextvars
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, TypedDict
 
 from langgraph.graph import END, START, StateGraph
+from langsmith.run_helpers import tracing_context
 from langsmith.utils import tracing_is_enabled
 from weaver import Plan
 
 from tailorbird.brief import Brief, build_brief
-from tailorbird.coder import Attempt, CoderResult, CoderSettings, ask, check, check_start, may_reask, settle
+from tailorbird.coder import (MAX_ATTEMPTS, Attempt, CoderResult, CoderSettings, ask, check, check_start,
+                              may_reask, settle)
 from tailorbird.consequences import Consequences, compute_consequences
 from tailorbird.gate import GateReport, manual_gate
 from tailorbird.provider import Provider, Response
 from tailorbird.synthesizer import Summary, SynthSettings, synthesize
+
+
+# brief, write, gate and summary run once; coder and check run once per attempt. One step to spare,
+# because the graph framework stops a run that reaches its limit, not one that passes it.
+STEP_LIMIT = 4 + 2 * MAX_ATTEMPTS + 1
 
 
 class PipelineError(RuntimeError):
@@ -58,14 +66,26 @@ class _State(TypedDict, total=False):
 
 def run_pipeline(plan: Plan, node_id: str, workspace: Path, provider: Provider,
                  coder: CoderSettings, synth: SynthSettings) -> PipelineRun:
-    """Run one node through every stage. Stops after the coder if its files were not written."""
-    end = build_pipeline(provider, coder, synth).invoke(
-        {"plan": plan, "node_id": node_id, "workspace": Path(workspace), "attempts": ()})
+    """Run one node through every stage. Stops after the coder if its files were not written.
+
+    The graph runs sealed off from its surroundings. It starts in an empty
+    context, so a tracer switched on by the calling code is not inherited; its
+    tracing is switched off outright; and its step limit is given here, so the
+    environment cannot cut a run short after the model has been paid.
+    """
+    compiled = build_pipeline(provider, coder, synth)
+    start: _State = {"plan": plan, "node_id": node_id, "workspace": Path(workspace), "attempts": ()}
+
+    def sealed() -> _State:
+        with tracing_context(enabled=False):
+            return compiled.invoke(start, {"recursion_limit": STEP_LIMIT})
+
+    end = contextvars.Context().run(sealed)
     return PipelineRun(end["brief"], end["facts"], end["coded"], end.get("gate"), end.get("summary"))
 
 
 def build_pipeline(provider: Provider, coder: CoderSettings, synth: SynthSettings):
-    """The compiled graph. It keeps no checkpoint and retries nothing.
+    """The compiled graph. It keeps no checkpoint and retries nothing. Run it through `run_pipeline`.
 
     The graph framework can send every node's input and output to a tracing
     service when the environment switches that on, so no graph is built then.
