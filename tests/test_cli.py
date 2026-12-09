@@ -1,0 +1,434 @@
+"""The command line: `python -m tailorbird run PLAN NODE --out DIR`.
+
+Until a live provider exists (A5), a run needs scripted answers (`--fake`), and
+every call still goes through the spend cap, on a ledger of the run's own so a
+fake run can never count against the real month. `--dry-run` shows the first
+prompt and the worst-case cost and asks nothing.
+
+Exit codes: 0 a summary was written · 1 the run ended without one · 2 refused
+before any model was asked · 3 failed after a model was asked.
+
+Everything here is made up: the plan, the prices, the answers.
+"""
+
+import contextlib
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from decimal import ROUND_UP, Decimal
+from pathlib import Path
+from unittest import mock
+
+from weaver import load_plan
+
+from tailorbird import coder
+from tailorbird.brief import build_brief
+from tailorbird.provider import FakeProvider
+
+ROOT = Path(__file__).resolve().parent.parent
+NOWHERE = "http://127.0.0.1:9"
+TRACING = ("LANGSMITH_TRACING", "LANGSMITH_TRACING_V2", "LANGCHAIN_TRACING", "LANGCHAIN_TRACING_V2")
+
+PLAN = """
+[plan]
+schema = 3
+title = "Tea timer"
+
+[[node]]
+id = "A0"
+title = "Clock source"
+status = "done"
+scope = "L"
+amount = "F"
+complexity = "E"
+files = ["timer/clock.py"]
+
+[[node]]
+id = "A1"
+title = "Tick counter"
+deps = ["A0"]
+scope = "L"
+amount = "F"
+complexity = "E"
+files = ["timer/count.py", "tests/test_count.py"]
+verify = "python -m unittest tests.test_count"
+notes = "Count the ticks of the made-up clock."
+
+[[node]]
+id = "V1"
+title = "v0.1"
+kind = "release"
+deps = ["A1"]
+scope = "L"
+amount = "1"
+complexity = "T"
+verify = "tag"
+"""
+
+CONFIG = """
+monthly_limit_usd = "1.00"
+max_timeout_s = 120
+
+[coder]
+model = "made-up-model"
+max_tokens = 4000
+thinking_budget = 1000
+timeout_s = 90
+
+[summary]
+model = "made-up-model"
+max_tokens = 800
+thinking_budget = 0
+timeout_s = 60
+
+[prices.made-up-model]
+input_usd_per_mtok = "0.10"
+output_usd_per_mtok = "0.50"
+max_input_tokens = 100000
+as_of = "20261103"
+source = "a made-up price list"
+"""
+
+GOOD = ("=== FILE: timer/count.py ===\ndef count():\n    return 1\n=== END FILE ===\n"
+        "=== FILE: tests/test_count.py ===\nimport unittest\n=== END FILE ===\n")
+BAD = "=== FILE: timer/count.py ===\nonly one file\n=== END FILE ===\n"
+PROSE = "The counter is drafted."
+
+
+def _usd(value: Decimal) -> str:
+    return f"${value.quantize(Decimal('0.000001'), rounding=ROUND_UP)}"
+
+
+class Cli(unittest.TestCase):
+    def setUp(self) -> None:
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        self.home = Path(holder.name)
+        self.plan = self.home / "plan.toml"
+        self.plan.write_text(PLAN, encoding="utf-8")
+        self.config = self.home / "config.toml"
+        self.config.write_text(CONFIG, encoding="utf-8")
+        self.out = self.home / "out"
+        environment = {name: value for name, value in os.environ.items() if name not in TRACING}
+        environment["LANGSMITH_ENDPOINT"] = NOWHERE
+        patcher = mock.patch.dict(os.environ, environment, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.asked = []
+        real = FakeProvider.complete
+
+        def counted(fake, request):
+            self.asked.append(request)
+            return real(fake, request)
+
+        patcher = mock.patch.object(FakeProvider, "complete", counted)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _answers(self, *answers) -> Path:
+        path = self.home / "answers.json"
+        path.write_text(json.dumps(list(answers)), encoding="utf-8")
+        return path
+
+    def _main(self, *extra, node="A1", out=None, config=True):
+        """Run the command line in this process; returns (exit code, stdout, stderr)."""
+        from tailorbird.__main__ import main
+
+        argv = ["run", str(self.plan), node, "--out", str(out or self.out)]
+        argv += ["--config", str(self.config)] if config else []
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            try:
+                code = main([*argv, *extra])
+            except SystemExit as exit_:
+                code = exit_.code
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def _fake(self, answers, *extra, **kwargs):
+        return self._main("--fake", str(self._answers(*answers)), *extra, **kwargs)
+
+
+class FakeRun(Cli):
+    """A whole run on scripted answers leaves the workspace, the gate, the summary and the ledger."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.code, self.stdout, self.stderr = self._fake((GOOD, PROSE))
+
+    # -- exit 0 means a summary was written -- #
+    def test_exit_zero(self) -> None:
+        self.assertEqual(self.code, 0, self.stderr)
+
+    # -- the coder's files land in the workspace, inside DIR -- #
+    def test_workspace(self) -> None:
+        self.assertEqual((self.out / "workspace" / "timer" / "count.py").read_text(encoding="utf-8"),
+                         "def count():\n    return 1\n")
+
+    # -- the gate's report is written: nothing has been run, read first -- #
+    def test_gate_report(self) -> None:
+        gate = (self.out / "gate.txt").read_text(encoding="utf-8")
+        self.assertIn("nothing in the workspace has been run", gate)
+        self.assertIn("timer/count.py", gate)
+
+    # -- the summary carries the prose and the computed facts -- #
+    def test_summary(self) -> None:
+        summary = (self.out / "summary.txt").read_text(encoding="utf-8")
+        self.assertIn(PROSE, summary)
+        self.assertIn("FACTS (computed from the plan", summary)
+
+    # -- every call went through the cap: one reservation and one settlement per call -- #
+    def test_ledger_counts_each_call(self) -> None:
+        lines = (self.out / "ledger.jsonl").read_text(encoding="utf-8").splitlines()
+        events = [json.loads(line)["event"] for line in lines]
+        self.assertEqual(sorted(events), ["reserve", "reserve", "settle", "settle"])
+        self.assertEqual(len(self.asked), 2)
+
+    # -- the reader is pointed at the gate before anything else -- #
+    def test_points_at_the_gate(self) -> None:
+        self.assertIn(str(self.out / "gate.txt"), self.stdout)
+        self.assertIn("plain", self.stdout)
+
+    # -- the real ledger is never named: a fake run has its own -- #
+    def test_real_ledger_untouched(self) -> None:
+        self.assertNotIn(".local/state/tailorbird", self.stdout + self.stderr)
+
+
+class Outcomes(Cli):
+    # -- a re-ask that succeeds is still a full run -- #
+    def test_one_reask(self) -> None:
+        code, _, stderr = self._fake((BAD, GOOD, PROSE))
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(len(self.asked), 3)
+
+    # -- two failed answers: exit 1, the problems are named, nothing is written -- #
+    def test_coder_fails(self) -> None:
+        code, _, stderr = self._fake((BAD, BAD))
+        self.assertEqual(code, 1)
+        self.assertIn("tests/test_count.py", stderr)
+        self.assertFalse(self.out.exists())
+
+    # -- a refusal: exit 1, said plainly, not asked again -- #
+    def test_refusal(self) -> None:
+        from tailorbird.provider import Response, Usage
+
+        refusal = Response("", Usage(0, 0, 0), stop_reason="refusal")
+        with mock.patch("tailorbird.__main__._read_answers", return_value=[refusal, GOOD, PROSE]):
+            code, _, stderr = self._fake(("unused",))
+        self.assertEqual(code, 1)
+        self.assertIn("refused", stderr)
+        self.assertEqual(len(self.asked), 1)
+
+    # -- failing after a model was asked is exit 3, and says what was left behind -- #
+    def test_fails_after_a_call(self) -> None:
+        code, _, stderr = self._fake((GOOD,))  # the script runs out before the summary
+        self.assertEqual(code, 3)
+        self.assertIn("after 2 model call", stderr)
+        self.assertIn(str(self.out / "workspace"), stderr)
+
+
+class RefusedBeforeAnyCall(Cli):
+    """Exit 2, nothing asked, nothing written."""
+
+    def _refused(self, code, stderr, named) -> None:
+        self.assertEqual(code, 2, stderr)
+        self.assertIn(named, stderr)
+        self.assertEqual(self.asked, [])
+
+    # -- no live provider exists yet, so a run without scripted answers is refused -- #
+    def test_no_provider(self) -> None:
+        code, _, stderr = self._main()
+        self._refused(code, stderr, "--fake")
+        self.assertFalse(self.out.exists())
+
+    # -- DIR must be new -- #
+    def test_out_exists(self) -> None:
+        self.out.mkdir()
+        (self.out / "keep.txt").write_text("mine", encoding="utf-8")
+        code, _, stderr = self._fake((GOOD, PROSE))
+        self._refused(code, stderr, "already exists")
+        self.assertEqual(sorted(p.name for p in self.out.iterdir()), ["keep.txt"])
+
+    # -- DIR must not sit inside a repository -- #
+    def test_out_inside_a_repository(self) -> None:
+        (self.home / ".git").mkdir()
+        code, _, stderr = self._fake((GOOD, PROSE))
+        self._refused(code, stderr, "repository")
+        self.assertFalse(self.out.exists())
+
+    # -- an unknown node -- #
+    def test_unknown_node(self) -> None:
+        code, _, stderr = self._fake((GOOD, PROSE), node="Z9")
+        self._refused(code, stderr, "Z9")
+
+    # -- a plan Weaver refuses -- #
+    def test_broken_plan(self) -> None:
+        self.plan.write_text(PLAN.replace('deps = ["A0"]', 'deps = ["A7"]'), encoding="utf-8")
+        code, _, stderr = self._fake((GOOD, PROSE))
+        self._refused(code, stderr, "A7")
+
+    # -- a config the loader refuses -- #
+    def test_broken_config(self) -> None:
+        self.config.write_text(CONFIG.replace("max_timeout_s = 120\n", ""), encoding="utf-8")
+        code, _, stderr = self._fake((GOOD, PROSE))
+        self._refused(code, stderr, "max_timeout_s")
+
+    # -- the config is required: there is no default file to fall back on -- #
+    def test_config_required(self) -> None:
+        code, _, stderr = self._fake((GOOD, PROSE), config=False)
+        self._refused(code, stderr, "--config")
+
+    # -- scripted answers must be a list of strings -- #
+    def test_bad_answers(self) -> None:
+        path = self.home / "answers.json"
+        for name, text in {"not JSON": "[", "not a list": '{"a": 1}', "a number": '["ok", 3]',
+                           "empty": "[]"}.items():
+            with self.subTest(name):
+                path.write_text(text, encoding="utf-8")
+                code, _, stderr = self._main("--fake", str(path))
+                self._refused(code, stderr, "answers")
+
+    # -- an unknown runner -- #
+    def test_unknown_runner(self) -> None:
+        code, _, stderr = self._fake((GOOD, PROSE), "--runner", "fast")
+        self._refused(code, stderr, "fast")
+
+    # -- the cap refuses the first call: still nothing was asked -- #
+    def test_cap_refuses_first_call(self) -> None:
+        self.config.write_text(CONFIG.replace('"1.00"', '"0.000001"'), encoding="utf-8")
+        code, _, stderr = self._fake((GOOD, PROSE))
+        self._refused(code, stderr, "limit")
+
+
+class GraphRunner(Cli):
+    # -- the graph runner, asked for by name, gives the same outputs -- #
+    def test_same_outputs(self) -> None:
+        code, stdout, stderr = self._fake((GOOD, PROSE), "--runner", "langgraph")
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("langgraph", stdout)
+        self.assertIn(PROSE, (self.out / "summary.txt").read_text(encoding="utf-8"))
+
+
+
+class DryRun(Cli):
+    def setUp(self) -> None:
+        super().setUp()
+        self.code, self.stdout, self.stderr = self._main("--dry-run")
+        self.prompt = build_brief(load_plan(self.plan), "A1").as_text()
+
+    # -- exit 0, and says that nothing was asked -- #
+    def test_exit_zero(self) -> None:
+        self.assertEqual(self.code, 0, self.stderr)
+        self.assertIn("no model is asked", self.stdout)
+
+    # -- nothing is asked and nothing is written -- #
+    def test_no_call_no_files(self) -> None:
+        self.assertEqual(self.asked, [])
+        self.assertFalse(self.out.exists())
+
+    # -- the first call is shown in full: its system text and its prompt -- #
+    def test_prints_first_call(self) -> None:
+        self.assertIn(coder.SYSTEM, self.stdout)
+        self.assertIn(self.prompt, self.stdout)
+
+    # -- the first call's worst case: input bytes + framing, output + thinking -- #
+    def test_first_call_cost(self) -> None:
+        input_bound = len(coder.SYSTEM.encode()) + len(self.prompt.encode()) + 200
+        worst = (input_bound * Decimal("0.10") + (4000 + 1000) * Decimal("0.50")) / 1_000_000
+        self.assertIn(_usd(worst), self.stdout)
+
+    # -- the whole run's bound: two coder calls and one summary, each with input at the price's limit -- #
+    def test_whole_run_bound(self) -> None:
+        coder_call = (100000 * Decimal("0.10") + 5000 * Decimal("0.50")) / 1_000_000
+        summary_call = (100000 * Decimal("0.10") + 800 * Decimal("0.50")) / 1_000_000
+        self.assertIn(_usd(2 * coder_call + summary_call), self.stdout)
+        self.assertIn("3 calls", self.stdout)
+
+    # -- the price is shown with its date and source, and the limit beside it -- #
+    def test_price_provenance(self) -> None:
+        for shown in ("20261103", "a made-up price list", "$1.00"):
+            self.assertIn(shown, self.stdout)
+
+    # -- a dry run refuses what the run would refuse: DIR inside a repository -- #
+    def test_refuses_out_inside_a_repository(self) -> None:
+        (self.home / ".git").mkdir()
+        code, _, stderr = self._main("--dry-run", out=self.home / "out3")
+        self.assertEqual(code, 2, stderr)
+        self.assertIn("repository", stderr)
+
+    # -- a dry run needs no scripted answers, and a given file is not read -- #
+    def test_fake_not_read(self) -> None:
+        code, _, stderr = self._main("--dry-run", "--fake", str(self.home / "absent.json"),
+                                     out=self.home / "out2")
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(self.asked, [])
+
+
+class AsAProgram(unittest.TestCase):
+    """`python -m tailorbird` as its own process, so what it loads can be seen."""
+
+    def setUp(self) -> None:
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        self.home = Path(holder.name)
+        (self.home / "plan.toml").write_text(PLAN, encoding="utf-8")
+        (self.home / "config.toml").write_text(CONFIG, encoding="utf-8")
+        (self.home / "answers.json").write_text(json.dumps([GOOD, PROSE]), encoding="utf-8")
+        self.environment = {name: value for name, value in os.environ.items() if name not in TRACING}
+        self.environment["LANGSMITH_ENDPOINT"] = NOWHERE
+
+    def _program(self, *argv) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, "-m", "tailorbird", *argv], cwd=ROOT, env=self.environment,
+                              capture_output=True, text=True, timeout=60)
+
+    # -- no arguments: exit 2 with the usage -- #
+    def test_no_arguments(self) -> None:
+        done = self._program()
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("usage", done.stderr)
+
+    # -- a default run loads nothing of the graph framework -- #
+    def test_plain_run_loads_no_framework(self) -> None:
+        script = ("import sys\nfrom tailorbird.__main__ import main\n"
+                  f"code = main(sys.argv[1:])\n"
+                  "print('LOADED', sorted(m for m in sys.modules if m.split('.')[0] in ('langgraph', 'langsmith', 'langchain_core')))\n"
+                  "sys.exit(code)\n")
+        home = self.home
+        done = subprocess.run([sys.executable, "-c", script, "run", str(home / "plan.toml"), "A1",
+                               "--out", str(home / "out"), "--config", str(home / "config.toml"),
+                               "--fake", str(home / "answers.json")],
+                              cwd=ROOT, env=self.environment, capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("LOADED []", done.stdout)
+
+    # -- tracing switched on: refused loudly, before any call, nothing written -- #
+    # Its own process for each variable: the tracing client caches what it reads from the
+    # environment, so switching a variable on inside a process that has already read it
+    # would go unseen by guard and client alike, and the test could not fail.
+    def test_tracing_refused(self) -> None:
+        for variable in TRACING:
+            with self.subTest(variable):
+                self.environment[variable] = "true"
+                out = self.home / f"out-{variable}"
+                done = self._program("run", str(self.home / "plan.toml"), "A1", "--out", str(out),
+                                     "--config", str(self.home / "config.toml"),
+                                     "--fake", str(self.home / "answers.json"), "--runner", "langgraph")
+                del self.environment[variable]
+                self.assertEqual(done.returncode, 2, done.stderr)
+                self.assertIn("no model was asked", done.stderr)
+                self.assertIn("tracing", done.stderr)
+                self.assertFalse(out.exists())
+
+    # -- the module runs as a program end to end -- #
+    def test_runs(self) -> None:
+        done = self._program("run", str(self.home / "plan.toml"), "A1", "--out", str(self.home / "out"),
+                             "--config", str(self.home / "config.toml"), "--fake", str(self.home / "answers.json"))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue((self.home / "out" / "summary.txt").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

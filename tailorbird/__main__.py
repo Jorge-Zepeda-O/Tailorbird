@@ -1,0 +1,219 @@
+"""The command line: `python -m tailorbird run PLAN NODE --out DIR --config FILE`.
+
+No live provider exists yet, so a run takes scripted answers (`--fake`). Every
+call still passes the spend cap, on a ledger of the run's own, so a fake run never
+counts against the real month. `--dry-run` shows the first call and the worst
+case and asks nothing.
+
+Exit codes: 0 a summary was written · 1 the run ended without one · 2 refused
+before any model was asked · 3 failed after a model was asked.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import tempfile
+from decimal import ROUND_UP, Decimal
+from pathlib import Path
+
+from weaver import Plan, PlanError, load_plan
+
+from tailorbird.brief import Brief, BriefError, build_brief
+from tailorbird.coder import MAX_ATTEMPTS, SYSTEM as CODER_SYSTEM, CoderError, ask, check_start
+from tailorbird.config import Config, ConfigError, load_config
+from tailorbird.consequences import ConsequencesError
+from tailorbird.gate import GateError
+from tailorbird.pipeline import RUNNERS, PipelineError, PipelineRun, run_pipeline
+from tailorbird.provider import FakeProvider, ProviderError, Request, Response, Usage
+from tailorbird.spend import CappedProvider, cost_usd, create_ledger, input_token_bound, worst_case_usd
+from tailorbird.synthesizer import SynthError
+
+# Raised by a stage or the cap; anything else is a bug and keeps its traceback.
+_STAGE_ERRORS = (ProviderError, PipelineError, BriefError, CoderError, ConsequencesError, GateError, SynthError)
+
+
+class Refused(Exception):
+    """The run is refused before any model was asked."""
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
+    try:
+        return _run(args)
+    except Refused as refused:
+        print(f"tailorbird: refused, no model was asked: {refused}", file=sys.stderr)
+        return 2
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="python -m tailorbird",
+                                     description="Draft one node of a Weaver plan, then summarise it.")
+    commands = parser.add_subparsers(dest="command", required=True)
+    run = commands.add_parser("run", help="run one node through every stage")
+    run.add_argument("plan", type=Path, help="the plan file (TOML)")
+    run.add_argument("node", help="the id of the node to draft")
+    run.add_argument("--out", type=Path, required=True, help="a new folder for the run's output")
+    run.add_argument("--config", type=Path, required=True, help="prices, the monthly limit and each stage's bounds")
+    run.add_argument("--runner", choices=RUNNERS, default="plain",
+                     help="plain (default) or langgraph, which refuses to run while tracing is on")
+    run.add_argument("--fake", type=Path, metavar="ANSWERS.json",
+                     help="scripted answers, a JSON list of strings (no live provider exists yet)")
+    run.add_argument("--dry-run", action="store_true",
+                     help="show the first call and the worst-case cost; ask nothing, write nothing")
+    return parser
+
+
+def _run(args: argparse.Namespace) -> int:
+    if not args.dry_run and args.fake is None:
+        raise Refused("no live provider exists yet (A5); pass --fake ANSWERS.json, or --dry-run")
+    config = _config(args.config)
+    plan, brief = _brief(args.plan, args.node)
+    out = Path(args.out)
+    if out.exists():
+        raise Refused(f"{out} already exists; a run only writes into a new folder")
+    try:
+        check_start(brief, out / "workspace")
+    except CoderError as problem:
+        raise Refused(str(problem)) from None
+    if args.dry_run:
+        _dry_run(brief, config, args.runner)
+        return 0
+    return _fake_run(plan, brief, out, config, args.runner, _read_answers(args.fake))
+
+
+def _config(path: Path) -> Config:
+    try:
+        return load_config(path)
+    except ConfigError as problem:
+        raise Refused(str(problem)) from None
+
+
+def _brief(path: Path, node_id: str) -> tuple[Plan, Brief]:
+    try:
+        plan = load_plan(path)
+        return plan, build_brief(plan, node_id)
+    except (PlanError, BriefError) as problem:
+        raise Refused(str(problem)) from None
+    except OSError as problem:
+        raise Refused(f"plan {path} cannot be read: {problem}") from None
+
+
+def _read_answers(path: Path) -> list[str | Response]:
+    try:
+        answers = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as problem:
+        raise Refused(f"scripted answers {path} cannot be read: {problem}") from None
+    if not isinstance(answers, list) or not answers or not all(isinstance(a, str) for a in answers):
+        raise Refused(f"scripted answers {path} must be a non-empty JSON list of strings")
+    return answers
+
+
+def _fake_run(plan: Plan, brief: Brief, out: Path, config: Config, runner: str,
+              answers: list[str | Response]) -> int:
+    fake = FakeProvider(answers)
+    with tempfile.TemporaryDirectory(prefix="tailorbird-fake-ledger-") as scratch:
+        ledger = Path(scratch) / "ledger.jsonl"
+        create_ledger(ledger)
+        provider = CappedProvider(fake, ledger, config.cap)
+        try:
+            run = run_pipeline(plan, brief.id, out / "workspace", provider, config.coder, config.synth, runner)
+        except _STAGE_ERRORS as problem:
+            if not fake.requests:
+                raise Refused(str(problem)) from None
+            _keep(ledger, out)
+            return _failed(problem, len(fake.requests), out)
+        if not run.ok:
+            return _no_summary(run)
+        _write(out / "gate.txt", run.gate.as_text())
+        _write(out / "summary.txt", run.summary.as_text())
+        _keep(ledger, out)
+    calls = len(fake.requests)
+    print(f"tailorbird: {brief.id} {brief.title}: summary written "
+          f"(runner: {runner}, {calls} model call{'s' * (calls != 1)}, scripted answers)\n"
+          f"READ FIRST: {out / 'gate.txt'}  (nothing in the workspace has been run)\n"
+          f"summary: {out / 'summary.txt'}\n"
+          f"ledger of this run: {out / 'ledger.jsonl'}")
+    return 0
+
+
+def _keep(ledger: Path, out: Path) -> None:
+    """The run's ledger goes beside its output, when there is an output folder to hold it."""
+    if out.is_dir():
+        _write(out / "ledger.jsonl", ledger.read_text(encoding="utf-8"))
+
+
+def _write(path: Path, text: str) -> None:
+    with path.open("x", encoding="utf-8") as handle:
+        handle.write(text)
+
+
+def _failed(problem: Exception, calls: int, out: Path) -> int:
+    left = (f"left behind: {out / 'workspace'} (not run, not summarised)"
+            if (out / "workspace").exists() else "nothing was written")
+    print(f"tailorbird: failed after {calls} model call{'s' * (calls != 1)}: {problem}\n{left}", file=sys.stderr)
+    return 3
+
+
+def _no_summary(run: PipelineRun) -> int:
+    coded = run.coded
+    if coded.refused:
+        reason = "the model refused the request; it was not asked again"
+    else:
+        reason = (f"the answer failed its checks after {coded.attempts} attempt(s):\n"
+                  + "\n".join(f"- {problem}" for problem in coded.problems))
+    print(f"tailorbird: {run.brief.id}: nothing was written; {reason}", file=sys.stderr)
+    return 1
+
+
+class _Shown(Exception):
+    pass
+
+
+class _Recorder:
+    """Takes the first call as the coder would make it, then stops: no model is asked."""
+
+    request: Request
+
+    def complete(self, request: Request) -> Response:
+        self.request = request
+        raise _Shown
+
+
+def _dry_run(brief: Brief, config: Config, runner: str) -> None:
+    recorder = _Recorder()
+    try:
+        ask(brief, recorder, config.coder)
+    except _Shown:
+        pass
+    first = recorder.request
+    coder_price = config.cap.prices[config.coder.model]
+    synth_price = config.cap.prices[config.synth.model]
+    whole = (MAX_ATTEMPTS * _bound(coder_price, config.coder.max_tokens, config.coder.thinking_budget)
+             + _bound(synth_price, config.synth.max_tokens, config.synth.thinking_budget))
+    too_big = input_token_bound(first) > coder_price.max_input_tokens
+    print(f"tailorbird: DRY RUN for {brief.id} {brief.title} (runner: {runner}): "
+          f"no model is asked and nothing is written.\n\n"
+          f"CALL 1 of at most {MAX_ATTEMPTS + 1}: the coder, model {first.model}\n"
+          f"--- system ---\n{CODER_SYSTEM}\n--- prompt ---\n{first.prompt}\n--- end ---\n"
+          f"Later calls (a re-ask, the summary) are built from the answers, so they cannot be shown before a run.\n\n"
+          f"WORST-CASE COST, at the price of {first.model} as of {coder_price.as_of} ({coder_price.source}):\n"
+          f"  first call: {_usd(worst_case_usd(first, coder_price))}"
+          f"{'  (the cap would REFUSE it: the prompt is larger than the price covers)' if too_big else ''}\n"
+          f"  whole run: at most {_usd(whole)} ({MAX_ATTEMPTS + 1} calls: {MAX_ATTEMPTS} to the coder and 1 "
+          f"for the summary, each with its input at its price's limit)\n"
+          f"  monthly limit: ${config.cap.monthly_limit_usd}")
+
+
+def _bound(price, max_tokens: int, thinking_budget: int) -> Decimal:
+    """The most one call can cost when the cap lets it through: input at the price's limit."""
+    return cost_usd(Usage(price.max_input_tokens, max_tokens, thinking_budget), price)
+
+
+def _usd(value: Decimal) -> str:
+    return f"${value.quantize(Decimal('0.000001'), rounding=ROUND_UP)}"
+
+
+if __name__ == "__main__":
+    sys.exit(main())
