@@ -116,8 +116,14 @@ class Cli(unittest.TestCase):
         # AMBIENT: the environment inherited from the caller. Defence: tracing variables stripped, endpoint
         # at a closed local port. In-process only, so no case here switches tracing on: the client caches
         # what it read, and such a case could not fail. Those cases live in AsAProgram.
+        # AMBIENT: the home folder, where the default config lives. Defence: HOME points at an empty folder
+        # inside the test's own, so a real ~/.config/tailorbird/config.toml is never read. Path.home() reads
+        # HOME on every call, so nothing is cached.
         environment ={name: value for name, value in os.environ.items() if name not in TRACING}
         environment["LANGSMITH_ENDPOINT"] = NOWHERE
+        self.user_home = self.home / "user_home"
+        self.user_home.mkdir()
+        environment["HOME"] = str(self.user_home)
         patcher = mock.patch.dict(os.environ, environment, clear=True)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -279,10 +285,12 @@ class RefusedBeforeAnyCall(Cli):
         code, _, stderr = self._fake((GOOD, PROSE))
         self._refused(code, stderr, "max_timeout_s")
 
-    # -- the config is required: there is no default file to fall back on -- #
-    def test_config_required(self) -> None:
+    # -- without --config and without the default file, the run is refused and names both -- #
+    def test_no_config_anywhere(self) -> None:
         code, _, stderr = self._fake((GOOD, PROSE), config=False)
         self._refused(code, stderr, "--config")
+        self.assertIn(str(self.user_home / ".config" / "tailorbird" / "config.toml"), stderr)
+        self.assertFalse(self.out.exists())
 
     # -- scripted answers must be a list of strings -- #
     def test_bad_answers(self) -> None:
@@ -304,6 +312,53 @@ class RefusedBeforeAnyCall(Cli):
         self.config.write_text(CONFIG.replace('"1.00"', '"0.000001"'), encoding="utf-8")
         code, _, stderr = self._fake((GOOD, PROSE))
         self._refused(code, stderr, "limit")
+
+
+class DefaultConfig(Cli):
+    """Without --config, the run reads ~/.config/tailorbird/config.toml, with the same checks."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.default = self.user_home / ".config" / "tailorbird" / "config.toml"
+        self.default.parent.mkdir(parents=True)
+
+    # -- the default file is used when --config is left out -- #
+    def test_default_used(self) -> None:
+        self.default.write_text(CONFIG, encoding="utf-8")
+        code, _, stderr = self._fake((GOOD, PROSE), config=False)
+        self.assertEqual(code, 0, stderr)
+        self.assertTrue((self.out / "summary.txt").is_file())
+
+    # -- an incomplete default file is refused as loudly as one named with --config -- #
+    def test_incomplete_default_refused(self) -> None:
+        self.default.write_text(CONFIG.replace("max_timeout_s = 120\n", ""), encoding="utf-8")
+        code, _, stderr = self._fake((GOOD, PROSE), config=False)
+        self.assertEqual(code, 2, stderr)
+        self.assertIn("max_timeout_s", stderr)
+        self.assertIn(str(self.default), stderr)
+        self.assertEqual(self.asked, [])
+
+    # -- --config wins over the default, even when the default is fine: no silent fallback -- #
+    def test_explicit_config_wins(self) -> None:
+        self.default.write_text(CONFIG, encoding="utf-8")
+        self.config.write_text(CONFIG.replace("max_timeout_s = 120\n", ""), encoding="utf-8")
+        code, _, stderr = self._fake((GOOD, PROSE))
+        self.assertEqual(code, 2, stderr)
+        self.assertIn(str(self.config), stderr)
+        self.assertEqual(self.asked, [])
+
+    # -- a good --config is used even when the default file is broken -- #
+    def test_explicit_config_skips_a_broken_default(self) -> None:
+        self.default.write_text("not toml [", encoding="utf-8")
+        code, _, stderr = self._fake((GOOD, PROSE))
+        self.assertEqual(code, 0, stderr)
+
+    # -- the dry run reads the default too -- #
+    def test_dry_run_uses_default(self) -> None:
+        self.default.write_text(CONFIG, encoding="utf-8")
+        code, stdout, stderr = self._main("--dry-run", config=False)
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("DRY RUN", stdout)
 
 
 class GraphRunner(Cli):

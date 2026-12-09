@@ -1,4 +1,6 @@
-"""The command line: `python -m tailorbird run PLAN NODE --out DIR --config FILE`.
+"""The command line: `python -m tailorbird run PLAN NODE --out DIR [--config FILE]`.
+
+Without --config, the config is read from ~/.config/tailorbird/config.toml.
 
 No live provider exists yet, so a run takes scripted answers (`--fake`). Every
 call still passes the spend cap, on a ledger of the run's own, so a fake run never
@@ -55,7 +57,9 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("plan", type=Path, help="the plan file (TOML)")
     run.add_argument("node", help="the id of the node to draft")
     run.add_argument("--out", type=Path, required=True, help="a new folder for the run's output")
-    run.add_argument("--config", type=Path, required=True, help="prices, the monthly limit and each stage's bounds")
+    run.add_argument("--config", type=Path,
+                     help="prices, the monthly limit and each stage's bounds "
+                          "(default: ~/.config/tailorbird/config.toml; see config.example.toml)")
     run.add_argument("--runner", choices=RUNNERS, default="plain",
                      help="plain (default) or langgraph, which refuses to run while tracing is on")
     run.add_argument("--fake", type=Path, metavar="ANSWERS.json",
@@ -83,11 +87,20 @@ def _run(args: argparse.Namespace) -> int:
     return _fake_run(plan, brief, out, config, args.runner, _read_answers(args.fake))
 
 
-def _config(path: Path) -> Config:
+def default_config_path() -> Path:
+    """Read on every call: HOME is never cached."""
+    return Path.home() / ".config" / "tailorbird" / "config.toml"
+
+
+def _config(given: Path | None) -> Config:
+    """--config when given, with no fallback; otherwise the default file, refused as loudly when absent."""
+    path = given if given is not None else default_config_path()
+    if given is None and not path.is_file():
+        raise Refused(f"no --config given and no config at {path}; copy config.example.toml there and fill it in")
     try:
         return load_config(path)
     except ConfigError as problem:
-        raise Refused(str(problem)) from None
+        raise Refused(str(problem)) from None  # the loader names the file in every refusal
 
 
 def _brief(path: Path, node_id: str) -> tuple[Plan, Brief]:

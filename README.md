@@ -26,11 +26,11 @@ LangGraph can send each step's input and output to a tracing service when the en
 ## Running it
 
 ```
-python -m tailorbird run PLAN NODE --out DIR --config CONFIG [--runner plain|langgraph] (--fake ANSWERS.json | --dry-run)
+python -m tailorbird run PLAN NODE --out DIR [--config CONFIG] [--runner plain|langgraph] (--fake ANSWERS.json | --dry-run)
 ```
 
 - `--out DIR` must be a new folder outside any repository. It receives `workspace/` (the drafted files, never run), `gate.txt` (read it first), `summary.txt` and `ledger.jsonl`.
-- `--config` names a TOML file with the monthly limit, the timeout ceiling, the dated prices and each stage's bounds. Nothing has a default; `config.example.toml` shows the shape and is refused until it is completed.
+- `--config` names a TOML file with the monthly limit, the timeout ceiling, the dated prices and each stage's bounds. Without it, the run reads `~/.config/tailorbird/config.toml`, and is refused if that file is missing. A given `--config` never falls back to the default. No value inside the file has a default; `config.example.toml` shows the shape and is refused until it is completed.
 - `--fake` gives scripted answers as a JSON list of strings. Until a live provider exists, a run needs them. Every call still passes the spend cap, on a ledger of the run's own.
 - `--dry-run` prints the first call in full and the worst-case cost, and asks nothing.
 - `--runner langgraph` uses the graph runner, which refuses to run while tracing is on. The default is `plain`.
