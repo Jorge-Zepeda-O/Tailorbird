@@ -113,7 +113,10 @@ class Cli(unittest.TestCase):
         self.config = self.home / "config.toml"
         self.config.write_text(CONFIG, encoding="utf-8")
         self.out = self.home / "out"
-        environment = {name: value for name, value in os.environ.items() if name not in TRACING}
+        # AMBIENT: the environment inherited from the caller. Defence: tracing variables stripped, endpoint
+        # at a closed local port. In-process only, so no case here switches tracing on: the client caches
+        # what it read, and such a case could not fail. Those cases live in AsAProgram.
+        environment ={name: value for name, value in os.environ.items() if name not in TRACING}
         environment["LANGSMITH_ENDPOINT"] = NOWHERE
         patcher = mock.patch.dict(os.environ, environment, clear=True)
         patcher.start()
@@ -405,9 +408,9 @@ class AsAProgram(unittest.TestCase):
         self.assertIn("LOADED []", done.stdout)
 
     # -- tracing switched on: refused loudly, before any call, nothing written -- #
-    # Its own process for each variable: the tracing client caches what it reads from the
-    # environment, so switching a variable on inside a process that has already read it
-    # would go unseen by guard and client alike, and the test could not fail.
+    # AMBIENT: the environment, cached by the tracing client at first read. Defence: its own process
+    # for each variable, since switching one on inside a process that has already read it would go
+    # unseen by guard and client alike, and the test could not fail.
     def test_tracing_refused(self) -> None:
         for variable in TRACING:
             with self.subTest(variable):

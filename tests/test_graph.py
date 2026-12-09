@@ -41,6 +41,10 @@ SYNTH = SynthSettings("synth-model", 800, 0, 60.0)
 
 
 def _clear_tracing_cache() -> None:
+    # AMBIENT: the environment. The tracing client caches every variable it reads (get_env_var is
+    # lru_cached), so a variable set after the first read would reach neither the guard nor the client.
+    # Defence: cleared before and after every test here; a refusal test that does see "true" proves the
+    # clear took effect. Without it, a refusal test cannot fail.
     from langsmith.utils import get_env_var
 
     get_env_var.cache_clear()

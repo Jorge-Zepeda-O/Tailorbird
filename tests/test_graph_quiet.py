@@ -18,7 +18,10 @@ FRAMEWORK_PREFIXES = ("LANGSMITH_", "LANGCHAIN_", "LANGGRAPH_", "OTEL_")
 
 
 def _probe(switch: str = "none", answers: str = "happy", **environment: str) -> dict:
-    env = {name: value for name, value in os.environ.items() if not name.startswith(FRAMEWORK_PREFIXES)}
+    # AMBIENT: the environment, cached by the tracing client at first read, and the network a traced run
+    # would reach. Defence: each case is a fresh process with every framework variable stripped and the
+    # endpoint at a closed local port; run the suite inside `unshare -r -n`.
+    env ={name: value for name, value in os.environ.items() if not name.startswith(FRAMEWORK_PREFIXES)}
     env.update({"PYTHONPATH": str(ROOT), "LANGSMITH_ENDPOINT": NOWHERE, "LANGCHAIN_ENDPOINT": NOWHERE,
                 **environment})
     done = subprocess.run([sys.executable, str(ROOT / "tests" / "probe_run.py"), switch, answers, "langgraph"],

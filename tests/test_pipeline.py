@@ -155,7 +155,10 @@ class TheFrameworkStaysOut(unittest.TestCase):
     """Each case is its own process (tests/probe_run.py), so what got loaded can be counted."""
 
     def _probe(self, runner: str, **environment: str) -> dict:
-        env = {name: value for name, value in os.environ.items()
+        # AMBIENT: the environment, cached by the tracing client at first read, and which modules are
+        # already loaded. Defence: a fresh process per case, framework variables stripped, endpoint at a
+        # closed local port.
+        env ={name: value for name, value in os.environ.items()
                if not name.startswith(("LANGSMITH_", "LANGCHAIN_", "LANGGRAPH_", "OTEL_"))}
         env.update({"PYTHONPATH": str(ROOT), "LANGSMITH_ENDPOINT": NOWHERE, "LANGCHAIN_ENDPOINT": NOWHERE,
                     **environment})
