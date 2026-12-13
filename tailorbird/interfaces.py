@@ -22,7 +22,9 @@ from tailorbird.brief import Brief, BriefError, Interface, build_brief
 
 # About 10k tokens: well inside the price's input bound, and a refusal rather than a trim above it.
 LIMIT_CHARS = 40_000
-_SHORT_VALUE = 80
+# A14: long enough for a real lookup table (Weaver's DIMENSIONS); past it, the elision says so,
+# because a bare `...` is also a legal Python value.
+_SHORT_VALUE = 1024
 _NOT_PYTHON = "(not Python: not shown)"
 
 
@@ -130,4 +132,6 @@ def _constant(node: ast.Assign | ast.AnnAssign) -> str:
     if node.value is None:
         return f"{name}{annotation}"
     value = ast.unparse(node.value)
-    return f"{name}{annotation} = {value if len(value) <= _SHORT_VALUE else '...'}"
+    if len(value) > _SHORT_VALUE:
+        return f"{name}{annotation} = ...  # value not shown: {len(value)} characters"
+    return f"{name}{annotation} = {value}"

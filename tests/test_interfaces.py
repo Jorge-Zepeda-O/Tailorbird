@@ -18,7 +18,7 @@ SOURCE = textwrap.dedent('''\
     from dataclasses import dataclass
 
     STATUSES = ("todo", "doing", "done", "blocked")
-    LONG = "''' + "x" * 120 + '''"
+    LONG = "''' + "x" * 2000 + '''"
     _HIDDEN = 1
 
 
@@ -96,7 +96,7 @@ class Extraction(unittest.TestCase):
         for expected in (
             '"""The plan model."""',
             "STATUSES = ('todo', 'doing', 'done', 'blocked')",
-            "LONG = ...",
+            "LONG = ...  # value not shown: 2002 characters",
             "@dataclass(frozen=True)",
             "class Node:",
             '    """One unit of work."""',
@@ -155,6 +155,26 @@ def _brief(node_id="A2"):
     from tailorbird.brief import build_brief
 
     return build_brief(_plan(), node_id)
+
+
+class ConstantBound(unittest.TestCase):
+    """A14: a constant is shown whole up to 1,024 characters, and an elision says it is one."""
+
+    @staticmethod
+    def _line(value_chars: int) -> str:
+        # The value unparses with its two quotes, so the string inside is two shorter.
+        return _extract(f"V = '{'x' * (value_chars - 2)}'\n").strip()
+
+    def test_shown_whole_up_to_the_bound(self) -> None:
+        for chars in (80, 81, 1024):
+            with self.subTest(chars=chars):
+                self.assertEqual(self._line(chars), f"V = '{'x' * (chars - 2)}'")
+
+    def test_elided_past_the_bound_and_names_itself(self) -> None:
+        self.assertEqual(self._line(1025), "V = ...  # value not shown: 1025 characters")
+
+    def test_a_real_ellipsis_is_not_an_elision(self) -> None:
+        self.assertEqual(_extract("V = ...\n").strip(), "V = ...")
 
 
 class Attached(unittest.TestCase):
