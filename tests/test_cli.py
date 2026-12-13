@@ -97,6 +97,9 @@ GOOD = ("=== FILE: timer/count.py ===\ndef count():\n    return 1\n=== END FILE 
         "=== FILE: tests/test_count.py ===\nimport unittest\n=== END FILE ===\n")
 BAD = "=== FILE: timer/count.py ===\nonly one file\n=== END FILE ===\n"
 PROSE = "The counter is drafted."
+# A13: the made-up word on the boundary list, and the list itself (its pattern sits on line 2).
+WORD = "plumtree"
+PATTERNS = "# made-up list\nplum ?tree\n"
 
 
 def _usd(value: Decimal) -> str:
@@ -112,6 +115,8 @@ class Cli(unittest.TestCase):
         self.plan.write_text(PLAN, encoding="utf-8")
         self.config = self.home / "config.toml"
         self.config.write_text(CONFIG, encoding="utf-8")
+        self.patterns = self.home / "patterns.txt"
+        self.patterns.write_text(PATTERNS, encoding="utf-8")
         self.out = self.home / "out"
         # AMBIENT: the environment inherited from the caller. Defence: tracing variables stripped, endpoint
         # at a closed local port. In-process only, so no case here switches tracing on: the client caches
@@ -143,12 +148,13 @@ class Cli(unittest.TestCase):
         path.write_text(json.dumps(list(answers)), encoding="utf-8")
         return path
 
-    def _main(self, *extra, node="A1", out=None, config=True):
+    def _main(self, *extra, node="A1", out=None, config=True, patterns=True):
         """Run the command line in this process; returns (exit code, stdout, stderr)."""
         from tailorbird.__main__ import main
 
         argv = ["run", str(self.plan), node, "--out", str(out or self.out)]
         argv += ["--config", str(self.config)] if config else []
+        argv += ["--patterns", str(self.patterns)] if patterns else []
         stdout, stderr = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             try:
@@ -428,6 +434,26 @@ class LiveRun(Cli):
         self.assertIn("live", stdout)
         self.assertIn(str(self.ledger), stdout)
 
+    # -- A13: a brief carrying a word on the boundary list never reaches the transport -- #
+    def test_boundary_refused_before_sending(self) -> None:
+        self.plan.write_text(PLAN.replace('notes = "Count the ticks', 'notes = "Plumtree: count the ticks'),
+                             encoding="utf-8")
+        code, _, stderr = self._main("--live")
+        self.assertEqual(code, 2, stderr)
+        self.assertIn("boundary", stderr)
+        self.assertEqual(self.sent, [])
+        self.assertFalse(self.ledger.exists())
+
+    # -- A13: a live draft carrying the word is never sent back for its summary -- #
+    def test_boundary_guards_every_live_call(self) -> None:
+        tainted = GOOD.replace("def count():\n    return 1\n", "def count():\n    # plumtree\n    return 1\n")
+        code, stdout, stderr = self._live(tainted, PROSE)
+        self.assertEqual(code, 3, stderr)
+        self.assertEqual(len(self.sent), 1)  # the coder only
+        self.assertIn("timer/count.py line 2", stderr)
+        self.assertNotIn(WORD, (stdout + stderr).lower())
+        self.assertEqual(sorted(self._events()), ["reserve", "settle"])
+
     # -- the real ledger is appended to, never replaced, across runs -- #
     def test_ledger_kept_across_runs(self) -> None:
         self._live(GOOD, PROSE)
@@ -591,6 +617,114 @@ class DryRun(Cli):
         self.assertEqual(self.asked, [])
 
 
+class Boundary(Cli):
+    """A13: no word on the boundary list goes out, and a draft or summary carrying one fails, saying where.
+
+    The patterns are the union of the config's `boundary_patterns` and every `--patterns FILE`. No
+    pattern at all, a missing file or a file without patterns is refused: never read as "clean".
+    """
+
+    def _refused_at_origin(self, code, stdout, stderr, named) -> None:
+        self.assertEqual(code, 2, stderr)
+        self.assertIn("boundary", stderr)
+        self.assertIn(named, stderr)
+        self.assertNotIn(WORD, (stdout + stderr).lower())
+        self.assertEqual(self.asked, [])
+        self.assertFalse(self.out.exists())
+
+    def _plan_with(self, old: str, new: str) -> None:
+        self.plan.write_text(PLAN.replace(old, new), encoding="utf-8")
+
+    # -- no patterns anywhere: refused in every mode -- #
+    def test_no_patterns_refused(self) -> None:
+        for mode in (("--fake", str(self._answers(GOOD, PROSE))), ("--dry-run",), ("--live",)):
+            with self.subTest(mode=mode[0]):
+                code, stdout, stderr = self._main(*mode, patterns=False)
+                self._refused_at_origin(code, stdout, stderr, "no boundary patterns")
+
+    # -- a pattern file that is missing or holds no pattern: refused -- #
+    def test_unusable_file_refused(self) -> None:
+        empty = self.home / "empty.txt"
+        empty.write_text("# nothing yet\n", encoding="utf-8")
+        for path in (self.home / "absent.txt", empty):
+            with self.subTest(path=path.name):
+                self.patterns = path
+                code, stdout, stderr = self._fake((GOOD, PROSE))
+                self._refused_at_origin(code, stdout, stderr, path.name)
+
+    # -- the word in the node's notes, a dependency's title, or an interface: refused, in every mode -- #
+    def test_brief_with_the_word_refused(self) -> None:
+        source = self.home / "source"
+        (source / "timer").mkdir(parents=True)
+        (source / "timer" / "clock.py").write_text("def plumtree_tick() -> int:\n    return 0\n", encoding="utf-8")
+        cases = {
+            "notes": (('notes = "Count the ticks', 'notes = "Plumtree: count the ticks'), ()),
+            "dependency title": (('title = "Clock source"', 'title = "Plum tree clock source"'), ()),
+            "interface": (("", ""), ("--source", str(source))),
+        }
+        for name, ((old, new), extra) in cases.items():
+            for mode in (("--fake", str(self._answers(GOOD, PROSE))), ("--dry-run",)):
+                with self.subTest(case=name, mode=mode[0]):
+                    self._plan_with(old, new)
+                    code, stdout, stderr = self._main(*mode, *extra)
+                    self._refused_at_origin(code, stdout, stderr, "prompt line")
+
+    # -- the config's list and the run line's list are one: a word on either is caught -- #
+    def test_config_and_flag_united(self) -> None:
+        (self.home / "config_list.txt").write_text("quince\n", encoding="utf-8")
+        self.config.write_text(CONFIG.replace("max_timeout_s = 120\n",
+                                              'max_timeout_s = 120\nboundary_patterns = "config_list.txt"\n'),
+                               encoding="utf-8")
+        for note, patterns in (("Quince", True), ("Plumtree", True), ("Quince", False)):
+            with self.subTest(note=note, flag=patterns):
+                self._plan_with('notes = "Count the ticks', f'notes = "{note}: count the ticks')
+                code, _, stderr = self._fake((GOOD, PROSE), patterns=patterns)
+                self.assertEqual(code, 2, stderr)
+                self.assertIn("boundary", stderr)
+                self.assertEqual(self.asked, [])
+
+    # -- the config's list alone is enough -- #
+    def test_config_alone(self) -> None:
+        self.config.write_text(CONFIG.replace("max_timeout_s = 120\n",
+                                              'max_timeout_s = 120\nboundary_patterns = "patterns.txt"\n'),
+                               encoding="utf-8")
+        code, _, stderr = self._fake((GOOD, PROSE), patterns=False)
+        self.assertEqual(code, 0, stderr)
+
+    # -- a draft carrying the word: the summary call is never made, and the files are named -- #
+    def test_draft_with_the_word(self) -> None:
+        tainted = GOOD.replace("def count():\n    return 1\n", "def count():\n    # plumtree\n    return 1\n")
+        for runner in ("plain", "langgraph"):
+            with self.subTest(runner=runner):
+                out = self.home / f"out-{runner}"
+                self.asked.clear()
+                code, stdout, stderr = self._fake((tainted, PROSE), "--runner", runner, out=out)
+                self.assertEqual(code, 3, stderr)
+                self.assertEqual(len(self.asked), 1)  # the coder only: the draft never went back out
+                self.assertIn("boundary", stderr)
+                self.assertIn("timer/count.py line 2", stderr)
+                self.assertNotIn(WORD, (stdout + stderr).lower())
+                self.assertFalse((out / "summary.txt").exists())
+
+    # -- a summary carrying the word: written for the reader, but the gate fails and names it -- #
+    def test_summary_with_the_word(self) -> None:
+        code, stdout, stderr = self._fake((GOOD, "The counter is drafted, plumtree."))
+        self.assertEqual(code, 3, stderr)
+        self.assertEqual(len(self.asked), 2)
+        gate = (self.out / "gate.txt").read_text(encoding="utf-8")
+        self.assertIn("BOUNDARY: FAILED", gate)
+        self.assertIn("the summary line", gate)
+        self.assertNotIn(WORD, gate.lower())
+        self.assertIn("the summary line", stderr)
+        self.assertNotIn(WORD, (stdout + stderr).lower())
+
+    # -- a clean run says nothing about the boundary in its gate but that it was checked -- #
+    def test_clean_run_checked(self) -> None:
+        code, _, stderr = self._fake((GOOD, PROSE))
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("BOUNDARY: clean", (self.out / "gate.txt").read_text(encoding="utf-8"))
+
+
 class AsAProgram(unittest.TestCase):
     """`python -m tailorbird` as its own process, so what it loads can be seen."""
 
@@ -601,6 +735,7 @@ class AsAProgram(unittest.TestCase):
         (self.home / "plan.toml").write_text(PLAN, encoding="utf-8")
         (self.home / "config.toml").write_text(CONFIG, encoding="utf-8")
         (self.home / "answers.json").write_text(json.dumps([GOOD, PROSE]), encoding="utf-8")
+        (self.home / "patterns.txt").write_text(PATTERNS, encoding="utf-8")
         self.environment = {name: value for name, value in os.environ.items() if name not in TRACING}
         self.environment["LANGSMITH_ENDPOINT"] = NOWHERE
 
@@ -623,7 +758,7 @@ class AsAProgram(unittest.TestCase):
         home = self.home
         done = subprocess.run([sys.executable, "-c", script, "run", str(home / "plan.toml"), "A1",
                                "--out", str(home / "out"), "--config", str(home / "config.toml"),
-                               "--fake", str(home / "answers.json")],
+                               "--patterns", str(home / "patterns.txt"), "--fake", str(home / "answers.json")],
                               cwd=ROOT, env=self.environment, capture_output=True, text=True, timeout=60)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("LOADED []", done.stdout)
@@ -639,6 +774,7 @@ class AsAProgram(unittest.TestCase):
                 out = self.home / f"out-{variable}"
                 done = self._program("run", str(self.home / "plan.toml"), "A1", "--out", str(out),
                                      "--config", str(self.home / "config.toml"),
+                                     "--patterns", str(self.home / "patterns.txt"),
                                      "--fake", str(self.home / "answers.json"), "--runner", "langgraph")
                 del self.environment[variable]
                 self.assertEqual(done.returncode, 2, done.stderr)
@@ -649,7 +785,8 @@ class AsAProgram(unittest.TestCase):
     # -- the module runs as a program end to end -- #
     def test_runs(self) -> None:
         done = self._program("run", str(self.home / "plan.toml"), "A1", "--out", str(self.home / "out"),
-                             "--config", str(self.home / "config.toml"), "--fake", str(self.home / "answers.json"))
+                             "--config", str(self.home / "config.toml"), "--fake", str(self.home / "answers.json"),
+                             "--patterns", str(self.home / "patterns.txt"))
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertTrue((self.home / "out" / "summary.txt").exists())
 

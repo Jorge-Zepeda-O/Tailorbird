@@ -5,11 +5,13 @@ out, names one it does not know, or sets bounds the cap would refuse is refused
 when it is loaded, before any model could be asked.
 """
 
+import os
 import tempfile
 import tomllib
 import unittest
 from decimal import Decimal
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -85,6 +87,56 @@ class Loads(unittest.TestCase):
     def test_float_price_is_read_by_its_text(self) -> None:
         config = _load(GOOD.replace('input_usd_per_mtok = "0.10"', "input_usd_per_mtok = 0.1"))
         self.assertEqual(config.cap.prices["made-up-model"].input_usd_per_mtok, Decimal("0.1"))
+
+
+class BoundaryPatterns(unittest.TestCase):
+    """A13: the optional `boundary_patterns` key names the machine's own pattern files.
+
+    One path or a list of them. `~` is the home folder; a relative path is read from the config
+    file's folder, never from wherever the run was started. Whether the files exist is checked when
+    they are loaded, not here.
+    """
+
+    def _with(self, line: str | None):
+        from tailorbird.config import load_config
+
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        folder = Path(holder.name)
+        text = GOOD if line is None else GOOD.replace("max_timeout_s = 120\n", f"max_timeout_s = 120\n{line}\n")
+        path = folder / "config.toml"
+        path.write_text(text, encoding="utf-8")
+        return load_config(path), folder
+
+    # -- absent: none named (the run line may still name some) -- #
+    def test_absent(self) -> None:
+        config, _ = self._with(None)
+        self.assertEqual(config.boundary_patterns, ())
+
+    # -- one relative path: read from the config file's folder -- #
+    def test_relative_to_the_config(self) -> None:
+        config, folder = self._with('boundary_patterns = "lists/private.txt"')
+        self.assertEqual(config.boundary_patterns, (folder / "lists" / "private.txt",))
+
+    # -- a list keeps its order; an absolute path is kept as it is -- #
+    def test_list(self) -> None:
+        config, folder = self._with('boundary_patterns = ["a.txt", "/elsewhere/b.txt"]')
+        self.assertEqual(config.boundary_patterns, (folder / "a.txt", Path("/elsewhere/b.txt")))
+
+    # -- `~` is the home folder -- #
+    def test_home(self) -> None:
+        with tempfile.TemporaryDirectory() as home:
+            with mock.patch.dict(os.environ, {"HOME": home}):
+                config, _ = self._with('boundary_patterns = "~/p.txt"')
+        self.assertEqual(config.boundary_patterns, (Path(home) / "p.txt",))
+
+    # -- a value that names nothing usable is refused, naming the key -- #
+    def test_refusals(self) -> None:
+        for value in ('3', '""', '[]', '["a.txt", 4]', '["a.txt", ""]'):
+            with self.subTest(value=value):
+                with self.assertRaises(_error()) as caught:
+                    self._with(f"boundary_patterns = {value}")
+                self.assertIn("boundary_patterns", str(caught.exception))
 
 
 class Refuses(unittest.TestCase):

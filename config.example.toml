@@ -8,6 +8,11 @@ monthly_limit_usd = "1.00"
 # The longest any call may wait, in seconds.
 max_timeout_s = 120
 
+# The boundary list: words that must never leave this machine (README, "Before the first run").
+# Optional here, but a run needs at least one list, from this key or from --patterns FILE.
+# A relative path is read from this file's folder.
+# boundary_patterns = "boundary.txt"
+
 [coder]              # the call that drafts the node's files
 model = "claude-haiku-5-5"
 max_tokens = 8000    # covers thinking and answer together on this model

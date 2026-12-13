@@ -23,6 +23,8 @@ from pathlib import Path
 
 from weaver import Plan, PlanError, load_plan
 
+from tailorbird.boundary import (BoundaryError, BoundaryRefused, GuardedProvider, Hit, Patterns, describe,
+                                 load_patterns, scan_request, scan_workspace)
 from tailorbird.brief import Brief, BriefError
 from tailorbird.coder import MAX_ATTEMPTS, SYSTEM as CODER_SYSTEM, CoderError, ask, check_start
 from tailorbird.config import Config, ConfigError, load_config
@@ -65,6 +67,9 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--source", type=Path, metavar="DIR",
                      help="a copy of the repository the plan describes: the interfaces of the files the node "
                           "builds on are read from it and shown to the model, read-only")
+    run.add_argument("--patterns", type=Path, metavar="FILE", action="append", default=[],
+                     help="a boundary list: words that must never leave the machine, one regex per line; "
+                          "joined with the config's boundary_patterns, and at least one list is required")
     run.add_argument("--runner", choices=RUNNERS, default="plain",
                      help="plain (default) or langgraph, which refuses to run while tracing is on")
     run.add_argument("--live", action="store_true",
@@ -85,6 +90,7 @@ def _run(args: argparse.Namespace) -> int:
         raise Refused("say how to run: --live for the real model, --fake ANSWERS.json for scripted answers, "
                       "or --dry-run to preview")
     config = _config(args.config)
+    patterns = _patterns([*config.boundary_patterns, *args.patterns])
     plan, brief = _brief(args.plan, args.node, args.source)
     out = Path(args.out)
     if out.exists():
@@ -93,12 +99,23 @@ def _run(args: argparse.Namespace) -> int:
         check_start(brief, out / "workspace")
     except CoderError as problem:
         raise Refused(str(problem)) from None
+    first = _first_request(brief, config)
+    hits = scan_request(patterns, first)
+    if hits:
+        raise Refused("the brief crosses the boundary; nothing was sent:\n" + describe(hits))
     if args.dry_run:
-        _dry_run(brief, config, args.runner)
+        _dry_run(brief, first, config, args.runner)
         return 0
     if args.live:
-        return _live_run(plan, brief, out, config, args.runner, args.source)
-    return _fake_run(plan, brief, out, config, args.runner, _read_answers(args.fake), args.source)
+        return _live_run(plan, brief, out, config, args.runner, args.source, patterns)
+    return _fake_run(plan, brief, out, config, args.runner, _read_answers(args.fake), args.source, patterns)
+
+
+def _patterns(paths: list[Path]) -> Patterns:
+    try:
+        return load_patterns(paths)
+    except BoundaryError as problem:
+        raise Refused(str(problem)) from None
 
 
 def default_ledger_path() -> Path:
@@ -143,16 +160,17 @@ def _read_answers(path: Path) -> list[str | Response]:
 
 
 def _fake_run(plan: Plan, brief: Brief, out: Path, config: Config, runner: str,
-              answers: list[str | Response], source: Path | None) -> int:
+              answers: list[str | Response], source: Path | None, patterns: Patterns) -> int:
     with tempfile.TemporaryDirectory(prefix="tailorbird-fake-ledger-") as scratch:
         ledger = Path(scratch) / "ledger.jsonl"
         create_ledger(ledger)
-        provider = CappedProvider(FakeProvider(answers), ledger, config.cap)
+        provider = GuardedProvider(CappedProvider(FakeProvider(answers), ledger, config.cap), patterns)
         return _execute(plan, brief, out, config, runner, provider, "scripted answers", ledger,
-                        own_ledger=True, source=source)
+                        own_ledger=True, source=source, patterns=patterns)
 
 
-def _live_run(plan: Plan, brief: Brief, out: Path, config: Config, runner: str, source: Path | None) -> int:
+def _live_run(plan: Plan, brief: Brief, out: Path, config: Config, runner: str, source: Path | None,
+              patterns: Patterns) -> int:
     from tailorbird import anthropic_provider as live  # the SDK is loaded only for a live run
 
     for name, stage in (("coder", config.coder), ("summary", config.synth)):
@@ -161,16 +179,17 @@ def _live_run(plan: Plan, brief: Brief, out: Path, config: Config, runner: str, 
                           f"budget, their thinking counts toward max_tokens. Set it to 0.")
     ledger = default_ledger_path()
     try:
-        provider = live.anthropic_provider(ledger, config.cap)
+        provider = GuardedProvider(live.anthropic_provider(ledger, config.cap), patterns)
         if not ledger.exists():
             create_ledger(ledger)
     except ProviderError as problem:
         raise Refused(str(problem)) from None
-    return _execute(plan, brief, out, config, runner, provider, "live", ledger, own_ledger=False, source=source)
+    return _execute(plan, brief, out, config, runner, provider, "live", ledger, own_ledger=False, source=source,
+                    patterns=patterns)
 
 
-def _execute(plan: Plan, brief: Brief, out: Path, config: Config, runner: str, provider: CappedProvider,
-             mode: str, ledger: Path, *, own_ledger: bool, source: Path | None) -> int:
+def _execute(plan: Plan, brief: Brief, out: Path, config: Config, runner: str, provider: GuardedProvider,
+             mode: str, ledger: Path, *, own_ledger: bool, source: Path | None, patterns: Patterns) -> int:
     """Runs the pipeline. A run's own ledger is copied beside its output; the real one is only named."""
     try:
         run = run_pipeline(plan, brief.id, out / "workspace", provider, config.coder, config.synth, runner,
@@ -180,14 +199,23 @@ def _execute(plan: Plan, brief: Brief, out: Path, config: Config, runner: str, p
             raise Refused(str(problem)) from None
         if own_ledger:
             _keep(ledger, out)
+        if isinstance(problem, BoundaryRefused):
+            problem = _drafts_crossed(patterns, out / "workspace", problem)
         return _failed(problem, provider.passed, out)
     if not run.ok:
         return _no_summary(run)
-    _write(out / "gate.txt", run.gate.as_text())
-    _write(out / "summary.txt", run.summary.as_text())
+    summary = run.summary.as_text()
+    crossed = scan_workspace(patterns, out / "workspace") + patterns.scan(summary, "the summary")
+    _write(out / "gate.txt", run.gate.as_text() + _boundary_section(crossed, patterns))
+    _write(out / "summary.txt", summary)
     if own_ledger:
         _keep(ledger, out)
     calls = provider.passed
+    if crossed:
+        print(f"tailorbird: {brief.id}: the output crosses the boundary after {calls} model call"
+              f"{'s' * (calls != 1)}; the gate fails. Read before passing anything on:\n{describe(crossed)}\n"
+              f"gate: {out / 'gate.txt'}", file=sys.stderr)
+        return 3
     shown = f"ledger of this run: {out / 'ledger.jsonl'}" if own_ledger else f"ledger (every live run): {ledger}"
     print(f"tailorbird: {brief.id} {brief.title}: summary written "
           f"(runner: {runner}, {calls} model call{'s' * (calls != 1)}, {mode})\n"
@@ -195,6 +223,23 @@ def _execute(plan: Plan, brief: Brief, out: Path, config: Config, runner: str, p
           f"summary: {out / 'summary.txt'}\n"
           f"{shown}")
     return 0
+
+
+def _drafts_crossed(patterns: Patterns, workspace: Path, refused: BoundaryRefused) -> Exception:
+    """A later request was refused: name the drafted lines that would have gone out in it."""
+    hits = scan_workspace(patterns, workspace) if workspace.is_dir() else ()
+    if not hits:
+        return refused
+    return BoundaryRefused("the drafted files cross the boundary, so they were not sent back for a summary:\n"
+                           + describe(hits))
+
+
+def _boundary_section(hits: tuple[Hit, ...], patterns: Patterns) -> str:
+    if hits:
+        return "\nBOUNDARY: FAILED. These lines match the boundary list; nothing here may be passed on:\n" \
+               + describe(hits) + "\n"
+    count = len(patterns.entries)
+    return f"\nBOUNDARY: clean (the drafted files and the summary, against {count} pattern{'s' * (count != 1)})\n"
 
 
 def _keep(ledger: Path, out: Path) -> None:
@@ -240,13 +285,17 @@ class _Recorder:
         raise _Shown
 
 
-def _dry_run(brief: Brief, config: Config, runner: str) -> None:
+def _first_request(brief: Brief, config: Config) -> Request:
+    """The first call exactly as the coder would make it; no model is asked."""
     recorder = _Recorder()
     try:
         ask(brief, recorder, config.coder)
     except _Shown:
         pass
-    first = recorder.request
+    return recorder.request
+
+
+def _dry_run(brief: Brief, first: Request, config: Config, runner: str) -> None:
     coder_price = config.cap.prices[config.coder.model]
     synth_price = config.cap.prices[config.synth.model]
     whole = (MAX_ATTEMPTS * _bound(coder_price, config.coder.max_tokens, config.coder.thinking_budget)
