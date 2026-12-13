@@ -12,8 +12,9 @@ from pathlib import Path
 
 from weaver import Plan
 
-from tailorbird.brief import Brief, build_brief
+from tailorbird.brief import Brief
 from tailorbird.coder import CoderResult, CoderSettings, run_coder
+from tailorbird.interfaces import brief_for
 from tailorbird.consequences import Consequences, compute_consequences
 from tailorbird.gate import GateReport, manual_gate
 from tailorbird.provider import Provider
@@ -42,17 +43,21 @@ class PipelineRun:
 
 
 def run_pipeline(plan: Plan, node_id: str, workspace: Path, provider: Provider,
-                 coder: CoderSettings, synth: SynthSettings, runner: str = "plain") -> PipelineRun:
-    """Run one node through every stage. Stops after the coder if its files were not written."""
+                 coder: CoderSettings, synth: SynthSettings, runner: str = "plain",
+                 source: Path | None = None) -> PipelineRun:
+    """Run one node through every stage. Stops after the coder if its files were not written.
+
+    With `source`, the brief carries the interfaces of the files the node builds on (A12).
+    """
     if runner not in RUNNERS:
         raise PipelineError(f"unknown runner {runner!r}; the runners are: {', '.join(RUNNERS)}")
     run = _run_plain if runner == "plain" else _run_graph
-    return run(plan, node_id, Path(workspace), provider, coder, synth)
+    return run(plan, node_id, Path(workspace), provider, coder, synth, source)
 
 
 def _run_plain(plan: Plan, node_id: str, workspace: Path, provider: Provider,
-               coder: CoderSettings, synth: SynthSettings) -> PipelineRun:
-    brief = build_brief(plan, node_id)
+               coder: CoderSettings, synth: SynthSettings, source: Path | None) -> PipelineRun:
+    brief = brief_for(plan, node_id, source)
     facts = compute_consequences(plan, node_id)
     coded = run_coder(brief, provider, workspace, coder)
     if not coded.ok:
@@ -62,7 +67,7 @@ def _run_plain(plan: Plan, node_id: str, workspace: Path, provider: Provider,
 
 
 def _run_graph(plan: Plan, node_id: str, workspace: Path, provider: Provider,
-               coder: CoderSettings, synth: SynthSettings) -> PipelineRun:
+               coder: CoderSettings, synth: SynthSettings, source: Path | None) -> PipelineRun:
     from tailorbird.graph import run_graph  # loaded only here, so a plain run never loads the framework
 
-    return run_graph(plan, node_id, workspace, provider, coder, synth)
+    return run_graph(plan, node_id, workspace, provider, coder, synth, source)

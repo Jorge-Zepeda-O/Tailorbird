@@ -20,7 +20,8 @@ from langsmith.run_helpers import tracing_context
 from langsmith.utils import tracing_is_enabled
 from weaver import Plan
 
-from tailorbird.brief import Brief, build_brief
+from tailorbird.brief import Brief
+from tailorbird.interfaces import brief_for
 from tailorbird.coder import (MAX_ATTEMPTS, Attempt, CoderResult, CoderSettings, ask, check, check_start,
                               may_reask, settle)
 from tailorbird.consequences import Consequences, compute_consequences
@@ -39,6 +40,7 @@ class _State(TypedDict, total=False):
     plan: Plan
     node_id: str
     workspace: Path
+    source: Path | None
     brief: Brief
     facts: Consequences
     response: Response
@@ -49,7 +51,7 @@ class _State(TypedDict, total=False):
 
 
 def run_graph(plan: Plan, node_id: str, workspace: Path, provider: Provider,
-              coder: CoderSettings, synth: SynthSettings) -> PipelineRun:
+              coder: CoderSettings, synth: SynthSettings, source: Path | None = None) -> PipelineRun:
     """Run one node through every stage. Stops after the coder if its files were not written.
 
     The graph runs sealed off from its surroundings. It starts in an empty
@@ -58,7 +60,8 @@ def run_graph(plan: Plan, node_id: str, workspace: Path, provider: Provider,
     environment cannot cut a run short after the model has been paid.
     """
     compiled = build_pipeline(provider, coder, synth)
-    start: _State = {"plan": plan, "node_id": node_id, "workspace": Path(workspace), "attempts": ()}
+    start: _State = {"plan": plan, "node_id": node_id, "workspace": Path(workspace), "source": source,
+                     "attempts": ()}
 
     def sealed() -> _State:
         with tracing_context(enabled=False):
@@ -79,7 +82,7 @@ def build_pipeline(provider: Provider, coder: CoderSettings, synth: SynthSetting
                             "a run would send the plan and the model's answers there")
 
     def brief_node(state: _State) -> _State:
-        brief = build_brief(state["plan"], state["node_id"])
+        brief = brief_for(state["plan"], state["node_id"], state.get("source"))
         check_start(brief, state["workspace"])
         return {"brief": brief, "facts": compute_consequences(state["plan"], state["node_id"])}
 

@@ -1,0 +1,133 @@
+"""The interfaces a node builds on: extracted from source, never written by hand (A12).
+
+A model drafting a new file has to use code that already exists, so it needs that code's
+shape: classes, fields, signatures and the first line of each docstring, and nothing of the
+bodies. The source is parsed with `ast`, never imported, so nothing in it runs. Because the
+text is computed from the code, it cannot drift from it.
+
+The files shown are those of the nodes the node builds on, read from a source folder (a
+throwaway copy of the real repository). They are read-only context: the coder still writes
+only the node's own files.
+"""
+
+from __future__ import annotations
+
+import ast
+from dataclasses import replace
+from pathlib import Path
+
+from weaver import Plan
+
+from tailorbird.brief import Brief, BriefError, Interface, build_brief
+
+# About 10k tokens: well inside the price's input bound, and a refusal rather than a trim above it.
+LIMIT_CHARS = 40_000
+_SHORT_VALUE = 80
+_NOT_PYTHON = "(not Python: not shown)"
+
+
+class InterfaceError(BriefError):
+    """The interfaces cannot be shown as asked."""
+
+
+def extract(source: str, path: str) -> str:
+    """The interface of one Python file, as text. Same source, same text."""
+    try:
+        module = ast.parse(source, filename=path)
+    except SyntaxError as problem:
+        raise InterfaceError(f"{path} does not parse: {problem.msg} (line {problem.lineno})") from None
+    lines = _docstring(module, "")
+    blocks = [lines] if lines else []
+    for node in module.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and _public(node.name):
+            blocks.append(_function(node, ""))
+        elif isinstance(node, ast.ClassDef) and _public(node.name):
+            blocks.append(_class(node))
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            line = _constant(node)
+            if line:
+                blocks.append([line])
+    return "\n\n".join("\n".join(block) for block in blocks)
+
+
+def brief_for(plan: Plan, node_id: str, source: Path | None = None) -> Brief:
+    """The one way every runner and the command line builds a node's brief."""
+    brief = build_brief(plan, node_id)
+    return attach_interfaces(brief, source) if source is not None else brief
+
+
+def attach_interfaces(brief: Brief, source: Path, *, limit_chars: int = LIMIT_CHARS) -> Brief:
+    """The brief with the interfaces of every upstream file, read from `source`."""
+    source = Path(source)
+    if not source.is_dir():
+        raise InterfaceError(f"source {source} is not a folder")
+    root = source.resolve()
+    shown: dict[str, Interface] = {}
+    for upstream in brief.upstream:
+        for rel in upstream.files:
+            if rel not in shown:
+                shown[rel] = Interface(rel, _read(root, source, rel, upstream.id))
+    total = sum(len(i.text) for i in shown.values())
+    if total > limit_chars:
+        raise InterfaceError(f"the interfaces come to {total} characters, over the bound of {limit_chars}; "
+                             f"they are refused, not trimmed")
+    return replace(brief, interfaces=tuple(shown.values()))
+
+
+def _read(root: Path, source: Path, rel: str, node_id: str) -> str:
+    candidate = root / rel
+    if Path(rel).is_absolute() or not candidate.resolve().is_relative_to(root):
+        raise InterfaceError(f"upstream file {rel} (node {node_id}) leads outside the source {source}")
+    if not candidate.is_file():
+        raise InterfaceError(f"upstream file {rel} (node {node_id}) is not in the source {source}")
+    if candidate.suffix != ".py":
+        return _NOT_PYTHON
+    try:
+        text = candidate.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as problem:
+        raise InterfaceError(f"upstream file {rel} cannot be read: {problem}") from None
+    return extract(text, rel)
+
+
+def _public(name: str) -> bool:
+    return not name.startswith("_")
+
+
+def _docstring(node: ast.AST, indent: str) -> list[str]:
+    text = ast.get_docstring(node)
+    first = text.strip().splitlines()[0] if text and text.strip() else ""
+    return [f'{indent}"""{first}"""'] if first else []
+
+
+def _function(node: ast.FunctionDef | ast.AsyncFunctionDef, indent: str) -> list[str]:
+    head = "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
+    returns = f" -> {ast.unparse(node.returns)}" if node.returns else ""
+    lines = [f"{indent}@{ast.unparse(d)}" for d in node.decorator_list]
+    lines.append(f"{indent}{head} {node.name}({ast.unparse(node.args)}){returns}")
+    return lines + _docstring(node, indent + "    ")
+
+
+def _class(node: ast.ClassDef) -> list[str]:
+    bases = ", ".join(ast.unparse(b) for b in [*node.bases, *node.keywords])
+    lines = [f"@{ast.unparse(d)}" for d in node.decorator_list]
+    lines.append(f"class {node.name}({bases}):" if bases else f"class {node.name}:")
+    lines += _docstring(node, "    ")
+    for item in node.body:
+        if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name) and _public(item.target.id):
+            lines.append(f"    {item.target.id}: {ast.unparse(item.annotation)}")
+        elif isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and (
+                _public(item.name) or item.name == "__init__"):
+            lines += _function(item, "    ")
+    return lines
+
+
+def _constant(node: ast.Assign | ast.AnnAssign) -> str:
+    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+    if len(targets) != 1 or not isinstance(targets[0], ast.Name) or not _public(targets[0].id):
+        return ""
+    name = targets[0].id
+    annotation = f": {ast.unparse(node.annotation)}" if isinstance(node, ast.AnnAssign) else ""
+    if node.value is None:
+        return f"{name}{annotation}"
+    value = ast.unparse(node.value)
+    return f"{name}{annotation} = {value if len(value) <= _SHORT_VALUE else '...'}"

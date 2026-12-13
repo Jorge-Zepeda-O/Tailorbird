@@ -491,6 +491,52 @@ class LiveRun(Cli):
         self.assertEqual(self.asked, [])
 
 
+class Source(Cli):
+    """--source DIR: the interfaces of the files a node builds on go into its prompt, read-only."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.source = self.home / "source"
+        (self.source / "timer").mkdir(parents=True)
+        (self.source / "timer" / "clock.py").write_text(
+            "class Clock:\n    def ticks(self) -> int:\n        return 0\n", encoding="utf-8")
+
+    # -- the first call's prompt carries the upstream interface -- #
+    def test_prompt_carries_interfaces(self) -> None:
+        code, _, stderr = self._fake((GOOD, PROSE), "--source", str(self.source))
+        self.assertEqual(code, 0, stderr)
+        prompt = self.asked[0].prompt
+        self.assertIn("INTERFACES", prompt)
+        self.assertIn("def ticks(self) -> int", prompt)
+        self.assertNotIn("return 0", prompt)
+
+    # -- the graph runner carries it too: both runners build the brief the same way -- #
+    def test_graph_runner_carries_interfaces(self) -> None:
+        code, _, stderr = self._fake((GOOD, PROSE), "--runner", "langgraph", "--source", str(self.source))
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("def ticks(self) -> int", self.asked[0].prompt)
+
+    # -- the dry run shows it too -- #
+    def test_dry_run_shows_interfaces(self) -> None:
+        code, stdout, stderr = self._main("--dry-run", "--source", str(self.source))
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("def ticks(self) -> int", stdout)
+
+    # -- without --source, the prompt is as before -- #
+    def test_no_source_no_section(self) -> None:
+        self._fake((GOOD, PROSE))
+        self.assertNotIn("INTERFACES", self.asked[0].prompt)
+
+    # -- a source that does not hold the upstream files is refused before any call -- #
+    def test_bad_source_refused(self) -> None:
+        for source, named in ((self.home / "absent", "not a folder"), (self.home, "timer/clock.py")):
+            with self.subTest(str(source)):
+                code, _, stderr = self._fake((GOOD, PROSE), "--source", str(source), out=self.home / "o")
+                self.assertEqual(code, 2, stderr)
+                self.assertIn(named, stderr)
+                self.assertEqual(self.asked, [])
+
+
 class DryRun(Cli):
     def setUp(self) -> None:
         super().setUp()

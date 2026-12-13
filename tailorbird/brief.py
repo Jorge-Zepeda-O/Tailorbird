@@ -31,6 +31,14 @@ class Upstream:
 
 
 @dataclass(frozen=True)
+class Interface:
+    """The extracted interface of one file the node builds on. Shown to the model, never written."""
+
+    path: str
+    text: str
+
+
+@dataclass(frozen=True)
 class Brief:
     plan_title: str
     plan_goal: str
@@ -42,6 +50,7 @@ class Brief:
     files: tuple[str, ...]
     decisions: tuple[str, ...]
     upstream: tuple[Upstream, ...]
+    interfaces: tuple[Interface, ...] = ()  # only with a source; see tailorbird.interfaces
 
     @property
     def gaps(self) -> tuple[str, ...]:
@@ -66,6 +75,10 @@ class Brief:
             f"VERIFY: {self.verify or '(none given)'}",
             "BUILDS ON:\n" + ("\n".join(u.as_line() for u in self.upstream) or "(nothing)"),
         ]
+        if self.interfaces:
+            sections.append("INTERFACES of the files above, extracted from the source (read-only: "
+                            "use them, do not rewrite these files):\n\n"
+                            + "\n\n".join(f"--- {i.path} ---\n{i.text}" for i in self.interfaces))
         return "\n\n".join(sections) + "\n"
 
 

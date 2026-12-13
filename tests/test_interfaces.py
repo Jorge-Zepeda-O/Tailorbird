@@ -1,0 +1,263 @@
+"""A12: the interfaces a node builds on, extracted from source and shown read-only in its brief.
+
+Extraction reads the source as text and parses it; it never imports or runs it. A brief built
+without a source is exactly the brief it always was.
+"""
+
+import os
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+
+from weaver import parse_plan
+
+SOURCE = textwrap.dedent('''\
+    """The plan model."""
+
+    from dataclasses import dataclass
+
+    STATUSES = ("todo", "doing", "done", "blocked")
+    LONG = "''' + "x" * 120 + '''"
+    _HIDDEN = 1
+
+
+    @dataclass(frozen=True)
+    class Node:
+        """One unit of work.
+
+        More detail that is not shown.
+        """
+
+        id: str
+        title: str
+        files: tuple[str, ...] = ()
+        _cache: dict = None
+
+        @property
+        def done(self) -> bool:
+            """Whether the node is finished."""
+            return self.id == "x"
+
+        def depends_on(self, other: "Node", *, seam: str = "build") -> bool:
+            return False
+
+        def _internal(self) -> None:
+            pass
+
+
+    class Plan:
+        def __init__(self, title: str, nodes: tuple[Node, ...]) -> None:
+            self.title = title
+
+        async def fetch(self, url: str) -> bytes:
+            return b""
+
+        def __repr__(self) -> str:
+            return "Plan"
+
+
+    def landings(plan: Plan) -> dict[str, str]:
+        """Where each node landed."""
+        return {}
+
+
+    def _helper() -> None:
+        pass
+    ''')
+
+
+def _extract(text, path="weaver/model.py"):
+    """The one place the tests call the extractor."""
+    from tailorbird.interfaces import extract
+
+    return extract(text, path)
+
+
+def _attach(brief, source, **kwargs):
+    from tailorbird.interfaces import attach_interfaces
+
+    return attach_interfaces(brief, source, **kwargs)
+
+
+def _error():
+    from tailorbird.interfaces import InterfaceError
+
+    return InterfaceError
+
+
+class Extraction(unittest.TestCase):
+    def setUp(self) -> None:
+        self.text = _extract(SOURCE)
+        self.lines = self.text.splitlines()
+
+    # -- what is shown: one row per claim -- #
+    def test_shown(self) -> None:
+        for expected in (
+            '"""The plan model."""',
+            "STATUSES = ('todo', 'doing', 'done', 'blocked')",
+            "LONG = ...",
+            "@dataclass(frozen=True)",
+            "class Node:",
+            '    """One unit of work."""',
+            "    id: str",
+            "    files: tuple[str, ...]",
+            "    @property",
+            "    def done(self) -> bool",
+            '        """Whether the node is finished."""',
+            "    def depends_on(self, other: 'Node', *, seam: str='build') -> bool",
+            "class Plan:",
+            "    def __init__(self, title: str, nodes: tuple[Node, ...]) -> None",
+            "    async def fetch(self, url: str) -> bytes",
+            "def landings(plan: Plan) -> dict[str, str]",
+            '    """Where each node landed."""',
+        ):
+            with self.subTest(expected):
+                self.assertIn(expected, self.lines)
+
+    # -- what is left out: private names, bodies, the rest of a docstring, imports, dunders but __init__ -- #
+    def test_left_out(self) -> None:
+        for absent in ("_HIDDEN", "_cache", "_internal", "_helper", "__repr__", "More detail",
+                       "return", "import", "self.title"):
+            with self.subTest(absent):
+                self.assertNotIn(absent, self.text)
+
+    # -- the same source gives the same text -- #
+    def test_deterministic(self) -> None:
+        self.assertEqual(_extract(SOURCE), self.text)
+
+    # -- a file that does not parse is refused, by name -- #
+    def test_syntax_error(self) -> None:
+        with self.assertRaises(_error()) as caught:
+            _extract("def broken(:\n", "weaver/bad.py")
+        self.assertIn("weaver/bad.py", str(caught.exception))
+
+    # -- the source is parsed, never run: top-level code that would act does nothing -- #
+    def test_never_runs_the_source(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            marker = Path(folder) / "ran"
+            hostile = f"open({str(marker)!r}, 'w').write('ran')\nraise SystemExit(3)\ndef f() -> None: ...\n"
+            self.assertIn("def f() -> None", _extract(hostile))
+            self.assertFalse(marker.exists())
+
+
+def _plan():
+    return parse_plan({"plan": {"schema": 3, "title": "Plan stats"}, "node": [
+        {"id": "A0", "title": "Model", "status": "done", "files": ["weaver/model.py", "README.md"]},
+        {"id": "A1", "title": "Loader", "status": "done", "files": ["weaver/load.py"]},
+        {"id": "A2", "title": "Stats", "deps": ["A0"], "runtime_deps": ["A1"],
+         "files": ["weaver/stats.py", "tests/test_stats.py"], "notes": "Count nodes by status."},
+        {"id": "A3", "title": "Lonely", "files": ["weaver/lonely.py"]},
+    ]})
+
+
+def _brief(node_id="A2"):
+    from tailorbird.brief import build_brief
+
+    return build_brief(_plan(), node_id)
+
+
+class Attached(unittest.TestCase):
+    def setUp(self) -> None:
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        self.root = Path(holder.name)
+        self.source = self.root / "source"
+        (self.source / "weaver").mkdir(parents=True)
+        (self.source / "weaver" / "model.py").write_text(SOURCE, encoding="utf-8")
+        (self.source / "weaver" / "load.py").write_text("def load_plan(path: str) -> 'Plan':\n    ...\n",
+                                                        encoding="utf-8")
+        (self.source / "README.md").write_text("# Weaver\n", encoding="utf-8")
+
+    def _write(self, rel, text):
+        path = self.source / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    # -- every upstream file is shown, upstream order then file order, build and runtime seams alike -- #
+    def test_order_and_seams(self) -> None:
+        brief = _attach(_brief(), self.source)
+        self.assertEqual([i.path for i in brief.interfaces], ["weaver/model.py", "README.md", "weaver/load.py"])
+
+    # -- a file that is not Python is named, not shown -- #
+    def test_not_python(self) -> None:
+        readme = _attach(_brief(), self.source).interfaces[1]
+        self.assertIn("not Python", readme.text)
+        self.assertNotIn("# Weaver", readme.text)
+
+    # -- the brief's text carries the interfaces, marked read-only -- #
+    def test_text(self) -> None:
+        text = _attach(_brief(), self.source).as_text()
+        self.assertIn("INTERFACES", text)
+        self.assertIn("read-only", text)
+        self.assertIn("def landings(plan: Plan) -> dict[str, str]", text)
+        self.assertIn("def load_plan(path: str) -> 'Plan'", text)
+        self.assertLess(text.index("BUILDS ON"), text.index("INTERFACES"))
+
+    # -- without a source, the brief and its text are exactly as before -- #
+    def test_no_source_unchanged(self) -> None:
+        brief = _brief()
+        self.assertEqual(brief.interfaces, ())
+        self.assertNotIn("INTERFACES", brief.as_text())
+
+    # -- a node with nothing upstream gets no section, not an empty one -- #
+    def test_nothing_upstream(self) -> None:
+        brief = _attach(_brief("A3"), self.source)
+        self.assertEqual(brief.interfaces, ())
+        self.assertNotIn("INTERFACES", brief.as_text())
+
+    # -- refusals, each naming the problem -- #
+    def test_missing_file(self) -> None:
+        (self.source / "weaver" / "load.py").unlink()
+        with self.assertRaises(_error()) as caught:
+            _attach(_brief(), self.source)
+        self.assertIn("weaver/load.py", str(caught.exception))
+
+    def test_source_not_a_folder(self) -> None:
+        with self.assertRaises(_error()):
+            _attach(_brief(), self.root / "absent")
+
+    def test_path_leaving_the_source(self) -> None:
+        (self.root / "outside.py").write_text("def secret() -> None: ...\n", encoding="utf-8")
+        for files in (["../outside.py"], [str(self.root / "outside.py")]):
+            with self.subTest(files[0]):
+                plan = parse_plan({"plan": {"schema": 3, "title": "t"}, "node": [
+                    {"id": "A0", "title": "a", "files": files},
+                    {"id": "A1", "title": "b", "deps": ["A0"], "files": ["x.py"]}]})
+                from tailorbird.brief import build_brief
+
+                with self.assertRaises(_error()) as caught:
+                    _attach(build_brief(plan, "A1"), self.source)
+                self.assertIn("outside", str(caught.exception))
+
+    def test_link_leaving_the_source(self) -> None:
+        (self.root / "outside.py").write_text("def secret() -> None: ...\n", encoding="utf-8")
+        (self.source / "weaver" / "load.py").unlink()
+        os.symlink(self.root / "outside.py", self.source / "weaver" / "load.py")
+        with self.assertRaises(_error()) as caught:
+            _attach(_brief(), self.source)
+        self.assertIn("outside", str(caught.exception))
+
+    def test_syntax_error_in_source(self) -> None:
+        self._write("weaver/load.py", "def broken(:\n")
+        with self.assertRaises(_error()) as caught:
+            _attach(_brief(), self.source)
+        self.assertIn("weaver/load.py", str(caught.exception))
+
+    # -- over the size bound: refused, never trimmed -- #
+    def test_size_bound(self) -> None:
+        total = sum(len(i.text) for i in _attach(_brief(), self.source).interfaces)
+        _attach(_brief(), self.source, limit_chars=total)  # exactly at the bound is fine
+        with self.assertRaises(_error()) as caught:
+            _attach(_brief(), self.source, limit_chars=total - 1)
+        self.assertIn(str(total - 1), str(caught.exception))
+
+    # -- a refusal is a brief refusal, so the command line treats it like one -- #
+    def test_error_is_a_brief_error(self) -> None:
+        from tailorbird.brief import BriefError
+
+        self.assertTrue(issubclass(_error(), BriefError))
+
+
+if __name__ == "__main__":
+    unittest.main()

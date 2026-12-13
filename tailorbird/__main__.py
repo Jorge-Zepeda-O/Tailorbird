@@ -23,11 +23,12 @@ from pathlib import Path
 
 from weaver import Plan, PlanError, load_plan
 
-from tailorbird.brief import Brief, BriefError, build_brief
+from tailorbird.brief import Brief, BriefError
 from tailorbird.coder import MAX_ATTEMPTS, SYSTEM as CODER_SYSTEM, CoderError, ask, check_start
 from tailorbird.config import Config, ConfigError, load_config
 from tailorbird.consequences import ConsequencesError
 from tailorbird.gate import GateError
+from tailorbird.interfaces import brief_for
 from tailorbird.pipeline import RUNNERS, PipelineError, PipelineRun, run_pipeline
 from tailorbird.provider import FakeProvider, ProviderError, Request, Response, Usage
 from tailorbird.spend import CappedProvider, cost_usd, create_ledger, input_token_bound, worst_case_usd
@@ -61,6 +62,9 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--config", type=Path,
                      help="prices, the monthly limit and each stage's bounds "
                           "(default: ~/.config/tailorbird/config.toml; see config.example.toml)")
+    run.add_argument("--source", type=Path, metavar="DIR",
+                     help="a copy of the repository the plan describes: the interfaces of the files the node "
+                          "builds on are read from it and shown to the model, read-only")
     run.add_argument("--runner", choices=RUNNERS, default="plain",
                      help="plain (default) or langgraph, which refuses to run while tracing is on")
     run.add_argument("--live", action="store_true",
@@ -81,7 +85,7 @@ def _run(args: argparse.Namespace) -> int:
         raise Refused("say how to run: --live for the real model, --fake ANSWERS.json for scripted answers, "
                       "or --dry-run to preview")
     config = _config(args.config)
-    plan, brief = _brief(args.plan, args.node)
+    plan, brief = _brief(args.plan, args.node, args.source)
     out = Path(args.out)
     if out.exists():
         raise Refused(f"{out} already exists; a run only writes into a new folder")
@@ -93,8 +97,8 @@ def _run(args: argparse.Namespace) -> int:
         _dry_run(brief, config, args.runner)
         return 0
     if args.live:
-        return _live_run(plan, brief, out, config, args.runner)
-    return _fake_run(plan, brief, out, config, args.runner, _read_answers(args.fake))
+        return _live_run(plan, brief, out, config, args.runner, args.source)
+    return _fake_run(plan, brief, out, config, args.runner, _read_answers(args.fake), args.source)
 
 
 def default_ledger_path() -> Path:
@@ -118,10 +122,10 @@ def _config(given: Path | None) -> Config:
         raise Refused(str(problem)) from None  # the loader names the file in every refusal
 
 
-def _brief(path: Path, node_id: str) -> tuple[Plan, Brief]:
+def _brief(path: Path, node_id: str, source: Path | None) -> tuple[Plan, Brief]:
     try:
         plan = load_plan(path)
-        return plan, build_brief(plan, node_id)
+        return plan, brief_for(plan, node_id, source)
     except (PlanError, BriefError) as problem:
         raise Refused(str(problem)) from None
     except OSError as problem:
@@ -139,15 +143,16 @@ def _read_answers(path: Path) -> list[str | Response]:
 
 
 def _fake_run(plan: Plan, brief: Brief, out: Path, config: Config, runner: str,
-              answers: list[str | Response]) -> int:
+              answers: list[str | Response], source: Path | None) -> int:
     with tempfile.TemporaryDirectory(prefix="tailorbird-fake-ledger-") as scratch:
         ledger = Path(scratch) / "ledger.jsonl"
         create_ledger(ledger)
         provider = CappedProvider(FakeProvider(answers), ledger, config.cap)
-        return _execute(plan, brief, out, config, runner, provider, "scripted answers", ledger, own_ledger=True)
+        return _execute(plan, brief, out, config, runner, provider, "scripted answers", ledger,
+                        own_ledger=True, source=source)
 
 
-def _live_run(plan: Plan, brief: Brief, out: Path, config: Config, runner: str) -> int:
+def _live_run(plan: Plan, brief: Brief, out: Path, config: Config, runner: str, source: Path | None) -> int:
     from tailorbird import anthropic_provider as live  # the SDK is loaded only for a live run
 
     for name, stage in (("coder", config.coder), ("summary", config.synth)):
@@ -161,14 +166,15 @@ def _live_run(plan: Plan, brief: Brief, out: Path, config: Config, runner: str) 
             create_ledger(ledger)
     except ProviderError as problem:
         raise Refused(str(problem)) from None
-    return _execute(plan, brief, out, config, runner, provider, "live", ledger, own_ledger=False)
+    return _execute(plan, brief, out, config, runner, provider, "live", ledger, own_ledger=False, source=source)
 
 
 def _execute(plan: Plan, brief: Brief, out: Path, config: Config, runner: str, provider: CappedProvider,
-             mode: str, ledger: Path, *, own_ledger: bool) -> int:
+             mode: str, ledger: Path, *, own_ledger: bool, source: Path | None) -> int:
     """Runs the pipeline. A run's own ledger is copied beside its output; the real one is only named."""
     try:
-        run = run_pipeline(plan, brief.id, out / "workspace", provider, config.coder, config.synth, runner)
+        run = run_pipeline(plan, brief.id, out / "workspace", provider, config.coder, config.synth, runner,
+                           source=source)
     except _STAGE_ERRORS as problem:
         if not provider.passed:
             raise Refused(str(problem)) from None
