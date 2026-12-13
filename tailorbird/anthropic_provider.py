@@ -71,13 +71,16 @@ class _Live:
 
 
 def _usage(usage: anthropic.types.Usage) -> Usage:
-    """On the safe side: cache tokens count as input, and thinking is never subtracted from output.
+    """`output_tokens` already includes thinking (the Console agreed to the token, 20261213).
 
-    If `output_tokens` already includes thinking, this records more than was spent, never less.
+    So the answer is the difference, and the cost counts `output_tokens` once while thinking stays
+    visible. Cache tokens count as input. Numbers that cannot both be true (more thinking than
+    output) fall back to the safe side: nothing is subtracted, so too much is recorded, never too little.
     """
-    thinking = usage.output_tokens_details.thinking_tokens if usage.output_tokens_details else 0
+    thinking = (usage.output_tokens_details.thinking_tokens if usage.output_tokens_details else 0) or 0
     cached = (usage.cache_creation_input_tokens or 0) + (usage.cache_read_input_tokens or 0)
-    return Usage(usage.input_tokens + cached, usage.output_tokens, thinking or 0)
+    answer = usage.output_tokens - thinking if thinking <= usage.output_tokens else usage.output_tokens
+    return Usage(usage.input_tokens + cached, answer, thinking)
 
 
 def _error_type(problem: anthropic.APIStatusError) -> str:

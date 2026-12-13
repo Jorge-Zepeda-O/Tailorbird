@@ -195,13 +195,42 @@ class TheResponse(Live):
             {"type": "text", "text": "part one, "}, {"type": "text", "text": "part two"}]))]
         self.assertEqual(self._provider().complete(_request()).text, "part one, part two")
 
-    # -- usage is recorded on the safe side: cache tokens count as input, thinking is never subtracted -- #
+    # -- output_tokens already includes thinking (Console, 20261213: 1,639 out = answer + thinking), so the
+    # -- answer is the difference and the cost counts output_tokens once; cache tokens count as input -- #
     def test_usage(self) -> None:
         self.answers = [httpx2.Response(200, json=_message(usage={
             "input_tokens": 100, "cache_creation_input_tokens": 20, "cache_read_input_tokens": 5,
             "output_tokens": 300, "output_tokens_details": {"thinking_tokens": 250}}))]
         usage = self._provider().complete(_request()).usage
-        self.assertEqual((usage.input_tokens, usage.output_tokens, usage.thinking_tokens), (125, 300, 250))
+        self.assertEqual((usage.input_tokens, usage.output_tokens, usage.thinking_tokens), (125, 50, 250))
+
+    # -- the recorded cost is the Console's: the smoke run's two calls, $0.0009853 -- #
+    def test_cost_matches_the_console(self) -> None:
+        from tailorbird.spend import Price, cost_usd
+
+        price = Price(input_usd_per_mtok=Decimal("0.10"), output_usd_per_mtok=Decimal("0.50"),
+                      max_input_tokens=100_000, as_of="20261213", source="a price list")
+        total = Decimal(0)
+        for given in ({"input_tokens": 266, "output_tokens": 1214, "output_tokens_details": {"thinking_tokens": 297}},
+                      {"input_tokens": 1392, "output_tokens": 425, "output_tokens_details": {"thinking_tokens": 182}}):
+            self.answers = [httpx2.Response(200, json=_message(usage=given))]
+            self.sent.clear()
+            total += cost_usd(self._provider().complete(_request()).usage, price)
+        self.assertEqual(total, Decimal("0.0009853"))
+
+    # -- all output was thinking: the answer is 0 tokens, and thinking is counted once -- #
+    def test_all_thinking(self) -> None:
+        self.answers = [httpx2.Response(200, json=_message(usage={
+            "input_tokens": 10, "output_tokens": 90, "output_tokens_details": {"thinking_tokens": 90}}))]
+        usage = self._provider().complete(_request()).usage
+        self.assertEqual((usage.output_tokens, usage.thinking_tokens), (0, 90))
+
+    # -- numbers that cannot both be true fall back to the safe side: nothing is subtracted -- #
+    def test_inconsistent_usage_safe_side(self) -> None:
+        self.answers = [httpx2.Response(200, json=_message(usage={
+            "input_tokens": 10, "output_tokens": 40, "output_tokens_details": {"thinking_tokens": 90}}))]
+        usage = self._provider().complete(_request()).usage
+        self.assertEqual((usage.output_tokens, usage.thinking_tokens), (40, 90))
 
 
 class TheCap(Live):
