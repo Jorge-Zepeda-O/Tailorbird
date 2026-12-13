@@ -370,6 +370,126 @@ class GraphRunner(Cli):
         self.assertIn(PROSE, (self.out / "summary.txt").read_text(encoding="utf-8"))
 
 
+class LiveRun(Cli):
+    """--live: the real provider, behind the cap, on the real ledger, against a stub transport here."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        # AMBIENT: the SDK's ANTHROPIC_* variables and the key. Defence: all stripped, a fake key set; HOME
+        # is already the test's own folder (Cli.setUp), so the "real" ledger is a file inside it. The
+        # transport is a stub and the suite runs offline: nothing can leave the machine.
+        for name in [name for name in os.environ if name.startswith(("ANTHROPIC_", "TAILORBIRD_"))]:
+            del os.environ[name]
+        os.environ["TAILORBIRD_API_KEY"] = "sk-test-not-a-real-key-0000"
+        self.ledger = self.user_home / ".local" / "state" / "tailorbird" / "ledger.jsonl"
+        self.config.write_text(CONFIG.replace("thinking_budget = 1000", "thinking_budget = 0"), encoding="utf-8")
+        self.sent = []
+        self.replies = []
+        import httpx2
+
+        from tailorbird import anthropic_provider as module
+
+        real = module.anthropic_provider
+
+        def stubbed(ledger, cap):
+            return real(ledger, cap, http_client=httpx2.Client(transport=httpx2.MockTransport(self._handler)))
+
+        patcher = mock.patch.object(module, "anthropic_provider", stubbed)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _handler(self, request):
+        import httpx2
+
+        self.sent.append(request)
+        reply = self.replies[len(self.sent) - 1] if len(self.sent) <= len(self.replies) else (500, "no reply")
+        status, text = reply
+        if status != 200:
+            return httpx2.Response(status, json={"type": "error", "error": {"type": "api_error", "message": text}})
+        return httpx2.Response(200, json={
+            "id": "msg_1", "type": "message", "role": "assistant", "model": "small-model",
+            "content": [{"type": "text", "text": text}], "stop_reason": "end_turn", "stop_sequence": None,
+            "usage": {"input_tokens": 100, "output_tokens": 50}})
+
+    def _live(self, *replies, out=None, **kwargs):
+        self.replies = [(200, reply) if isinstance(reply, str) else reply for reply in replies]
+        return self._main("--live", out=out, **kwargs)
+
+    def _events(self) -> list[str]:
+        return [json.loads(line)["event"] for line in self.ledger.read_text(encoding="utf-8").splitlines()]
+
+    # -- a live run writes the summary, and every call is in the real ledger -- #
+    def test_live_run(self) -> None:
+        code, stdout, stderr = self._live(GOOD, PROSE)
+        self.assertEqual(code, 0, stderr)
+        self.assertIn(PROSE, (self.out / "summary.txt").read_text(encoding="utf-8"))
+        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(sorted(self._events()), ["reserve", "reserve", "settle", "settle"])
+        self.assertIn("live", stdout)
+        self.assertIn(str(self.ledger), stdout)
+
+    # -- the real ledger is appended to, never replaced, across runs -- #
+    def test_ledger_kept_across_runs(self) -> None:
+        self._live(GOOD, PROSE)
+        self.sent.clear()
+        code, _, stderr = self._live(GOOD, PROSE, out=self.home / "out2")
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(self._events().count("reserve"), 4)
+
+    # -- the live ledger is not copied into the output: it holds every run, not this one -- #
+    def test_ledger_not_copied(self) -> None:
+        self._live(GOOD, PROSE)
+        self.assertFalse((self.out / "ledger.jsonl").exists())
+
+    # -- --live with --fake or --dry-run is refused: one mode per run -- #
+    def test_one_mode_only(self) -> None:
+        answers = self._answers(GOOD, PROSE)
+        for extra in (("--fake", str(answers)), ("--dry-run",)):
+            with self.subTest(extra[0]):
+                code, _, stderr = self._main("--live", *extra)
+                self.assertEqual(code, 2)
+                self.assertIn("not allowed with", stderr)
+        self.assertEqual(self.sent, [])
+
+    # -- no key: refused before anything is sent, exit 2 -- #
+    def test_no_key(self) -> None:
+        del os.environ["TAILORBIRD_API_KEY"]
+        code, _, stderr = self._live(GOOD, PROSE)
+        self.assertEqual(code, 2, stderr)
+        self.assertIn("TAILORBIRD_API_KEY", stderr)
+        self.assertEqual(self.sent, [])
+        self.assertFalse(self.out.exists())
+
+    # -- the cap refuses the first call: exit 2, nothing sent -- #
+    def test_cap_refuses_first_call(self) -> None:
+        self.config.write_text(self.config.read_text(encoding="utf-8").replace('"1.00"', '"0.000001"'),
+                               encoding="utf-8")
+        code, _, stderr = self._live(GOOD, PROSE)
+        self.assertEqual(code, 2, stderr)
+        self.assertIn("limit", stderr)
+        self.assertEqual(self.sent, [])
+
+    # -- a thinking budget is refused before the cap reserves anything -- #
+    def test_thinking_budget_refused_up_front(self) -> None:
+        self.config.write_text(CONFIG, encoding="utf-8")  # the coder's thinking_budget is 1000
+        code, _, stderr = self._live(GOOD, PROSE)
+        self.assertEqual(code, 2, stderr)
+        self.assertIn("thinking_budget", stderr)
+        self.assertEqual(self.sent, [])
+        self.assertFalse(self.ledger.exists() and "reserve" in self._events())
+
+    # -- the API fails on the first call: a model was asked, so exit 3 -- #
+    def test_api_error_after_sending(self) -> None:
+        code, _, stderr = self._live((500, "busy"))
+        self.assertEqual(code, 3, stderr)
+        self.assertIn("after 1 model call", stderr)
+        self.assertEqual(len(self.sent), 1)
+
+    # -- a live run never touches the scripted provider -- #
+    def test_no_scripted_answers_used(self) -> None:
+        self._live(GOOD, PROSE)
+        self.assertEqual(self.asked, [])
+
 
 class DryRun(Cli):
     def setUp(self) -> None:

@@ -2,10 +2,11 @@
 
 Without --config, the config is read from ~/.config/tailorbird/config.toml.
 
-No live provider exists yet, so a run takes scripted answers (`--fake`). Every
-call still passes the spend cap, on a ledger of the run's own, so a fake run never
-counts against the real month. `--dry-run` shows the first call and the worst
-case and asks nothing.
+A run says how it runs. `--live` asks the real model, behind the spend cap, on the
+real ledger (~/.local/state/tailorbird/ledger.jsonl). `--fake` takes scripted
+answers; every call still passes the cap, on a ledger of the run's own, so a fake
+run never counts against the real month. `--dry-run` shows the first call and the
+worst case and asks nothing.
 
 Exit codes: 0 a summary was written · 1 the run ended without one · 2 refused
 before any model was asked · 3 failed after a model was asked.
@@ -62,16 +63,23 @@ def _parser() -> argparse.ArgumentParser:
                           "(default: ~/.config/tailorbird/config.toml; see config.example.toml)")
     run.add_argument("--runner", choices=RUNNERS, default="plain",
                      help="plain (default) or langgraph, which refuses to run while tracing is on")
+    run.add_argument("--live", action="store_true",
+                     help="ask the real model, behind the spend cap, on the real ledger (key: TAILORBIRD_API_KEY); "
+                          "not with --fake or --dry-run")
     run.add_argument("--fake", type=Path, metavar="ANSWERS.json",
-                     help="scripted answers, a JSON list of strings (no live provider exists yet)")
+                     help="scripted answers, a JSON list of strings, on a ledger of the run's own")
     run.add_argument("--dry-run", action="store_true",
                      help="show the first call and the worst-case cost; ask nothing, write nothing")
     return parser
 
 
 def _run(args: argparse.Namespace) -> int:
-    if not args.dry_run and args.fake is None:
-        raise Refused("no live provider exists yet (A5); pass --fake ANSWERS.json, or --dry-run")
+    if args.live and (args.dry_run or args.fake is not None):
+        raise Refused("--live is not allowed with --fake or --dry-run: a live run asks the real model, "
+                      "the others never do")
+    if not (args.live or args.dry_run or args.fake is not None):
+        raise Refused("say how to run: --live for the real model, --fake ANSWERS.json for scripted answers, "
+                      "or --dry-run to preview")
     config = _config(args.config)
     plan, brief = _brief(args.plan, args.node)
     out = Path(args.out)
@@ -84,7 +92,14 @@ def _run(args: argparse.Namespace) -> int:
     if args.dry_run:
         _dry_run(brief, config, args.runner)
         return 0
+    if args.live:
+        return _live_run(plan, brief, out, config, args.runner)
     return _fake_run(plan, brief, out, config, args.runner, _read_answers(args.fake))
+
+
+def default_ledger_path() -> Path:
+    """The ledger of every live run, outside any repository. Read on every call: HOME is never cached."""
+    return Path.home() / ".local" / "state" / "tailorbird" / "ledger.jsonl"
 
 
 def default_config_path() -> Path:
@@ -125,34 +140,59 @@ def _read_answers(path: Path) -> list[str | Response]:
 
 def _fake_run(plan: Plan, brief: Brief, out: Path, config: Config, runner: str,
               answers: list[str | Response]) -> int:
-    fake = FakeProvider(answers)
     with tempfile.TemporaryDirectory(prefix="tailorbird-fake-ledger-") as scratch:
         ledger = Path(scratch) / "ledger.jsonl"
         create_ledger(ledger)
-        provider = CappedProvider(fake, ledger, config.cap)
-        try:
-            run = run_pipeline(plan, brief.id, out / "workspace", provider, config.coder, config.synth, runner)
-        except _STAGE_ERRORS as problem:
-            if not fake.requests:
-                raise Refused(str(problem)) from None
+        provider = CappedProvider(FakeProvider(answers), ledger, config.cap)
+        return _execute(plan, brief, out, config, runner, provider, "scripted answers", ledger, own_ledger=True)
+
+
+def _live_run(plan: Plan, brief: Brief, out: Path, config: Config, runner: str) -> int:
+    from tailorbird import anthropic_provider as live  # the SDK is loaded only for a live run
+
+    for name, stage in (("coder", config.coder), ("summary", config.synth)):
+        if stage.thinking_budget:
+            raise Refused(f"[{name}] thinking_budget is {stage.thinking_budget}; the live models take no thinking "
+                          f"budget, their thinking counts toward max_tokens. Set it to 0.")
+    ledger = default_ledger_path()
+    try:
+        provider = live.anthropic_provider(ledger, config.cap)
+        if not ledger.exists():
+            create_ledger(ledger)
+    except ProviderError as problem:
+        raise Refused(str(problem)) from None
+    return _execute(plan, brief, out, config, runner, provider, "live", ledger, own_ledger=False)
+
+
+def _execute(plan: Plan, brief: Brief, out: Path, config: Config, runner: str, provider: CappedProvider,
+             mode: str, ledger: Path, *, own_ledger: bool) -> int:
+    """Runs the pipeline. A run's own ledger is copied beside its output; the real one is only named."""
+    try:
+        run = run_pipeline(plan, brief.id, out / "workspace", provider, config.coder, config.synth, runner)
+    except _STAGE_ERRORS as problem:
+        if not provider.passed:
+            raise Refused(str(problem)) from None
+        if own_ledger:
             _keep(ledger, out)
-            return _failed(problem, len(fake.requests), out)
-        if not run.ok:
-            return _no_summary(run)
-        _write(out / "gate.txt", run.gate.as_text())
-        _write(out / "summary.txt", run.summary.as_text())
+        return _failed(problem, provider.passed, out)
+    if not run.ok:
+        return _no_summary(run)
+    _write(out / "gate.txt", run.gate.as_text())
+    _write(out / "summary.txt", run.summary.as_text())
+    if own_ledger:
         _keep(ledger, out)
-    calls = len(fake.requests)
+    calls = provider.passed
+    shown = f"ledger of this run: {out / 'ledger.jsonl'}" if own_ledger else f"ledger (every live run): {ledger}"
     print(f"tailorbird: {brief.id} {brief.title}: summary written "
-          f"(runner: {runner}, {calls} model call{'s' * (calls != 1)}, scripted answers)\n"
+          f"(runner: {runner}, {calls} model call{'s' * (calls != 1)}, {mode})\n"
           f"READ FIRST: {out / 'gate.txt'}  (nothing in the workspace has been run)\n"
           f"summary: {out / 'summary.txt'}\n"
-          f"ledger of this run: {out / 'ledger.jsonl'}")
+          f"{shown}")
     return 0
 
 
 def _keep(ledger: Path, out: Path) -> None:
-    """The run's ledger goes beside its output, when there is an output folder to hold it."""
+    """A run's own ledger goes beside its output, when there is an output folder to hold it."""
     if out.is_dir():
         _write(out / "ledger.jsonl", ledger.read_text(encoding="utf-8"))
 

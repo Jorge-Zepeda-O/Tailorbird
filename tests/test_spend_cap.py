@@ -294,6 +294,27 @@ class Cap(unittest.TestCase):
         self.assertEqual([(e["event"], e.get("n", e.get("reserve"))) for e in self._events()],
                          [("reserve", 1), ("settle", 1), ("reserve", 2), ("settle", 2)])
 
+    # --- what got past the cap: the command line's exit 2 vs 3 reads this
+
+    def test_passed_counts_calls_handed_to_the_provider(self) -> None:
+        capped = self._capped(FakeProvider(["one", "two"]))
+        self.assertEqual(capped.passed, 0)
+        capped.complete(_request())
+        capped.complete(_request())
+        self.assertEqual(capped.passed, 2)
+
+    def test_passed_counts_a_call_that_failed_in_the_provider(self) -> None:
+        capped = self._capped(FakeProvider([]))
+        with self.assertRaises(ProviderError):
+            capped.complete(_request())
+        self.assertEqual(capped.passed, 1)
+
+    def test_passed_does_not_count_a_refused_call(self) -> None:
+        capped = self._capped(FakeProvider(["never"]), _config(limit="0.000001"))
+        with self.assertRaises(ProviderError):
+            capped.complete(_request())
+        self.assertEqual(capped.passed, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -111,10 +111,12 @@ class CappedProvider:
         self._ledger = Path(ledger)
         self._config = config
         self._now = now
+        self.passed = 0  # calls the cap let through to the provider, whether or not they then succeeded
 
     def complete(self, request: Request) -> Response:
         price = self._price_for(request)
         number = self._reserve(request, worst_case_usd(request, price))
+        self.passed += 1
         response = self._inner.complete(request)
         self._append({"event": "settle", "reserve": number, "at": self._now().isoformat(),
                       "usd": str(cost_usd(response.usage, price)),
