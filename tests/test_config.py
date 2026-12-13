@@ -134,7 +134,7 @@ class Refuses(unittest.TestCase):
 
 
 class Example(unittest.TestCase):
-    """The example file in the repository states only what is decided, and is refused until the rest is."""
+    """The example file in the repository states what was decided, and nothing else."""
 
     def setUp(self) -> None:
         self.path = ROOT / "config.example.toml"
@@ -145,16 +145,17 @@ class Example(unittest.TestCase):
         price = self.data["prices"]["claude-haiku-5-5"]
         self.assertEqual(self.data["monthly_limit_usd"], "1.00")
         self.assertEqual((price["input_usd_per_mtok"], price["output_usd_per_mtok"],
-                          price["max_input_tokens"], price["as_of"]), ("0.10", "0.50", 100000, "20261103"))
+                          price["max_input_tokens"], price["as_of"]), ("0.10", "0.50", 100000, "20261213"))
 
-    # -- the undecided ones are left out, so the file as shipped cannot run -- #
-    def test_refused_until_completed(self) -> None:
+    # -- the approved bounds load as shipped, exactly as approved -- #
+    def test_loads_with_the_approved_bounds(self) -> None:
         from tailorbird.config import load_config
 
-        with self.assertRaises(_error()) as caught:
-            load_config(self.path)
-        for undecided in ("max_timeout_s", "coder", "summary"):
-            self.assertIn(undecided, str(caught.exception))
+        config = load_config(self.path)
+        self.assertEqual(config.cap.max_timeout_s, 120)
+        for stage, expected in ((config.coder, (8000, 0, 120)), (config.synth, (2000, 0, 60))):
+            self.assertEqual(stage.model, "claude-haiku-5-5")
+            self.assertEqual((stage.max_tokens, stage.thinking_budget, stage.timeout_s), expected)
 
 
 if __name__ == "__main__":

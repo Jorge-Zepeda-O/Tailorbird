@@ -1,25 +1,24 @@
-# Tailorbird config: copy this file outside the repository and complete it.
-# Every value is stated here; nothing has a default. As shipped, this file is
-# refused: the timeout ceiling and the stages' bounds are not decided yet
-# (they are set before the first live run, M2).
+# Tailorbird config: copy this file to ~/.config/tailorbird/config.toml (outside any repository).
+# Every value is stated here; nothing has a default. The bounds are the ones approved
+# for the first live runs.
 
 # The month's spend limit, in US dollars (1 euro, held in dollars as the stricter figure).
 monthly_limit_usd = "1.00"
 
-# The longest any call may wait, in seconds. Not decided yet.
-# max_timeout_s =
+# The longest any call may wait, in seconds.
+max_timeout_s = 120
 
-# [coder]            # the call that drafts the node's files
-# model = "claude-haiku-5-5"
-# max_tokens =       # covers thinking and answer together on this model
-# thinking_budget = 0  # the live provider refuses anything else: thinking has no budget of its own here
-# timeout_s =        # at most max_timeout_s
+[coder]              # the call that drafts the node's files
+model = "claude-haiku-5-5"
+max_tokens = 8000    # covers thinking and answer together on this model
+thinking_budget = 0  # the live provider refuses anything else: thinking has no budget of its own here
+timeout_s = 120      # at most max_timeout_s
 
-# [summary]          # the call that writes the summary prose
-# model = "claude-haiku-5-5"
-# max_tokens =       # covers thinking and answer together
-# thinking_budget = 0
-# timeout_s =
+[summary]            # the call that writes the summary prose
+model = "claude-haiku-5-5"
+max_tokens = 2000    # covers thinking and answer together
+thinking_budget = 0
+timeout_s = 60
 
 # A price has a date and a source, and the maintainer confirms it before it is used.
 # Thinking is billed at the output price. A larger prompt is refused, not priced.
@@ -27,5 +26,5 @@ monthly_limit_usd = "1.00"
 input_usd_per_mtok = "0.10"
 output_usd_per_mtok = "0.50"
 max_input_tokens = 100000
-as_of = "20261103"
-source = "Claude API reference bundled with Claude Code (cached 2026-11-03); same figures on the live pricing page, 20261207"
+as_of = "20261213"
+source = "Claude API reference bundled with Claude Code, re-read 20261213 (same figures since 20261103); confirmed by the maintainer the same day"
