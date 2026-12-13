@@ -13,6 +13,10 @@ max_timeout_s = 120
 # A relative path is read from this file's folder.
 # boundary_patterns = "boundary.txt"
 
+# Cross-project handles (other:D-22) that may appear anyway, one per line. Optional:
+# without a list, none may appear.
+# allowed_handles = "allowed_handles.txt"
+
 [coder]              # the call that drafts the node's files
 model = "claude-haiku-5-5"
 max_tokens = 8000    # covers thinking and answer together on this model

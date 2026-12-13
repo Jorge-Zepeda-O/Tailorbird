@@ -70,6 +70,9 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--patterns", type=Path, metavar="FILE", action="append", default=[],
                      help="a boundary list: words that must never leave the machine, one regex per line; "
                           "joined with the config's boundary_patterns, and at least one list is required")
+    run.add_argument("--allowed-handles", type=Path, metavar="FILE", action="append", default=[],
+                     help="cross-project handles (project:D-3) that may appear, one per line; joined with the "
+                          "config's allowed_handles. Without one, no such handle may appear")
     run.add_argument("--runner", choices=RUNNERS, default="plain",
                      help="plain (default) or langgraph, which refuses to run while tracing is on")
     run.add_argument("--live", action="store_true",
@@ -90,7 +93,8 @@ def _run(args: argparse.Namespace) -> int:
         raise Refused("say how to run: --live for the real model, --fake ANSWERS.json for scripted answers, "
                       "or --dry-run to preview")
     config = _config(args.config)
-    patterns = _patterns([*config.boundary_patterns, *args.patterns])
+    patterns = _patterns([*config.boundary_patterns, *args.patterns],
+                         [*config.allowed_handles, *args.allowed_handles])
     plan, brief = _brief(args.plan, args.node, args.source)
     out = Path(args.out)
     if out.exists():
@@ -111,9 +115,9 @@ def _run(args: argparse.Namespace) -> int:
     return _fake_run(plan, brief, out, config, args.runner, _read_answers(args.fake), args.source, patterns)
 
 
-def _patterns(paths: list[Path]) -> Patterns:
+def _patterns(paths: list[Path], allowed: list[Path]) -> Patterns:
     try:
-        return load_patterns(paths)
+        return load_patterns(paths, allowed)
     except BoundaryError as problem:
         raise Refused(str(problem)) from None
 

@@ -718,6 +718,50 @@ class Boundary(Cli):
         self.assertIn("the summary line", stderr)
         self.assertNotIn(WORD, (stdout + stderr).lower())
 
+    # -- A15: a cross-project handle in the brief is refused before any call, and never shown -- #
+    def test_handle_in_brief_refused(self) -> None:
+        # Only placeholders the repository's own scan allows appear in this file.
+        self._plan_with('notes = "Count the ticks', 'notes = "Per billing:D-12, count the ticks')
+        for mode in (("--fake", str(self._answers(GOOD, PROSE))), ("--dry-run",)):
+            with self.subTest(mode=mode[0]):
+                code, stdout, stderr = self._main(*mode)
+                self._refused_at_origin(code, stdout, stderr, "handle")
+                self.assertNotIn("billing", stdout + stderr)
+
+    # -- A15: an allowed handle passes, from the run line or the config; the lists are one -- #
+    def test_allowed_handle_passes(self) -> None:
+        self._plan_with('notes = "Count the ticks', 'notes = "Per project:D-3 and proj:T-1, count the ticks')
+        (self.home / "allowed_a.txt").write_text("project:D-3\n", encoding="utf-8")
+        (self.home / "allowed_b.txt").write_text("proj:T-1\n", encoding="utf-8")
+        self.config.write_text(CONFIG.replace("max_timeout_s = 120\n",
+                                              'max_timeout_s = 120\nallowed_handles = "allowed_a.txt"\n'),
+                               encoding="utf-8")
+        code, _, stderr = self._fake((GOOD, PROSE), "--allowed-handles", str(self.home / "allowed_b.txt"))
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(len(self.asked), 2)
+
+    # -- A15: one list alone does not cover a handle the other holds -- #
+    def test_allowed_lists_are_needed_together(self) -> None:
+        self._plan_with('notes = "Count the ticks', 'notes = "Per project:D-3 and proj:T-1, count the ticks')
+        (self.home / "allowed_b.txt").write_text("proj:T-1\n", encoding="utf-8")
+        code, stdout, stderr = self._fake((GOOD, PROSE), "--allowed-handles", str(self.home / "allowed_b.txt"))
+        self._refused_at_origin(code, stdout, stderr, "handle not on the allowed list")
+        self.assertIn("the prompt line", stderr)
+
+    # -- A15: a missing allowed list is refused -- #
+    def test_missing_allowed_list_refused(self) -> None:
+        code, stdout, stderr = self._fake((GOOD, PROSE), "--allowed-handles", str(self.home / "gone.txt"))
+        self._refused_at_origin(code, stdout, stderr, "gone.txt")
+
+    # -- A15: a draft citing a handle is never sent back, and the file and line are named -- #
+    def test_handle_in_draft(self) -> None:
+        tainted = GOOD.replace("def count():\n    return 1\n", "def count():\n    # billing:D-12\n    return 1\n")
+        code, stdout, stderr = self._fake((tainted, PROSE))
+        self.assertEqual(code, 3, stderr)
+        self.assertEqual(len(self.asked), 1)
+        self.assertIn("timer/count.py line 2", stderr)
+        self.assertNotIn("billing", stdout + stderr)
+
     # -- a clean run says nothing about the boundary in its gate but that it was checked -- #
     def test_clean_run_checked(self) -> None:
         code, _, stderr = self._fake((GOOD, PROSE))

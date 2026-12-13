@@ -90,12 +90,18 @@ class Loads(unittest.TestCase):
 
 
 class BoundaryPatterns(unittest.TestCase):
-    """A13: the optional `boundary_patterns` key names the machine's own pattern files.
+    """A13: the optional `boundary_patterns` key names the machine's own pattern files; A15: so does
+    `allowed_handles`, for its allowed-handle lists, read the same way.
 
     One path or a list of them. `~` is the home folder; a relative path is read from the config
     file's folder, never from wherever the run was started. Whether the files exist is checked when
     they are loaded, not here.
     """
+
+    KEY = "boundary_patterns"
+
+    def _paths(self, config):
+        return getattr(config, self.KEY)
 
     def _with(self, line: str | None):
         from tailorbird.config import load_config
@@ -111,32 +117,36 @@ class BoundaryPatterns(unittest.TestCase):
     # -- absent: none named (the run line may still name some) -- #
     def test_absent(self) -> None:
         config, _ = self._with(None)
-        self.assertEqual(config.boundary_patterns, ())
+        self.assertEqual(self._paths(config), ())
 
     # -- one relative path: read from the config file's folder -- #
     def test_relative_to_the_config(self) -> None:
-        config, folder = self._with('boundary_patterns = "lists/private.txt"')
-        self.assertEqual(config.boundary_patterns, (folder / "lists" / "private.txt",))
+        config, folder = self._with(f'{self.KEY} ="lists/private.txt"')
+        self.assertEqual(self._paths(config), (folder / "lists" / "private.txt",))
 
     # -- a list keeps its order; an absolute path is kept as it is -- #
     def test_list(self) -> None:
-        config, folder = self._with('boundary_patterns = ["a.txt", "/elsewhere/b.txt"]')
-        self.assertEqual(config.boundary_patterns, (folder / "a.txt", Path("/elsewhere/b.txt")))
+        config, folder = self._with(f'{self.KEY} =["a.txt", "/elsewhere/b.txt"]')
+        self.assertEqual(self._paths(config), (folder / "a.txt", Path("/elsewhere/b.txt")))
 
     # -- `~` is the home folder -- #
     def test_home(self) -> None:
         with tempfile.TemporaryDirectory() as home:
             with mock.patch.dict(os.environ, {"HOME": home}):
-                config, _ = self._with('boundary_patterns = "~/p.txt"')
-        self.assertEqual(config.boundary_patterns, (Path(home) / "p.txt",))
+                config, _ = self._with(f'{self.KEY} ="~/p.txt"')
+        self.assertEqual(self._paths(config), (Path(home) / "p.txt",))
 
     # -- a value that names nothing usable is refused, naming the key -- #
     def test_refusals(self) -> None:
         for value in ('3', '""', '[]', '["a.txt", 4]', '["a.txt", ""]'):
             with self.subTest(value=value):
                 with self.assertRaises(_error()) as caught:
-                    self._with(f"boundary_patterns = {value}")
-                self.assertIn("boundary_patterns", str(caught.exception))
+                    self._with(f"{self.KEY} = {value}")
+                self.assertIn(self.KEY, str(caught.exception))
+
+
+class AllowedHandles(BoundaryPatterns):
+    KEY = "allowed_handles"
 
 
 class Refuses(unittest.TestCase):

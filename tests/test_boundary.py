@@ -60,15 +60,15 @@ class Loading(_Files):
     def test_pattern_keeps_its_line(self) -> None:
         source = self._file("a.txt", PATTERNS)
         hits = _load(source).scan("a plumtree here", "the prompt")
-        self.assertEqual([(h.pattern_file, h.pattern_line) for h in hits], [(source, 3)])
+        self.assertEqual([h.rule for h in hits], [f"pattern {source} line 3"])
 
     # -- several files are one list: each hit names the file it came from -- #
     def test_files_are_united(self) -> None:
         first = self._file("a.txt", PATTERNS)
         second = self._file("b.txt", "quince\n")
         patterns = _load(first, second)
-        self.assertEqual([h.pattern_file for h in patterns.scan("quince", "x")], [second])
-        self.assertEqual([h.pattern_file for h in patterns.scan("plumtree", "x")], [first])
+        self.assertEqual([h.rule for h in patterns.scan("quince", "x")], [f"pattern {second} line 1"])
+        self.assertEqual([h.rule for h in patterns.scan("plumtree", "x")], [f"pattern {first} line 3"])
 
     # -- refusals: never read as "clean" -- #
     def test_no_files_refused(self) -> None:
@@ -130,6 +130,77 @@ class Scanning(_Files):
         self.assertIn("the summary line 1", text)
         self.assertIn("a.txt line 3", text)
         self.assertNotIn(WORD, text.lower())
+
+
+class Handles(_Files):
+    """A15: a cross-project decision handle (`word:D-n`, `word:T-n`) points into private docs.
+
+    The check is always on. Allowed lists are optional: none means no handle is allowed, the
+    strictest reading, so an empty list is never a hole. A listed handle matches exactly. A report
+    never shows the handle, since it names a private project.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.patterns_file = self._file("a.txt", PATTERNS)
+
+    def _with(self, *allowed_texts):
+        from tailorbird.boundary import load_patterns
+
+        allowed = [self._file(f"allowed{i}.txt", text) for i, text in enumerate(allowed_texts)]
+        return load_patterns([self.patterns_file], allowed)
+
+    # -- with no allowed list, every handle is a hit, named by place, never by the handle -- #
+    def test_no_list_allows_none(self) -> None:
+        # Only placeholders the repository's own scan allows appear here: the scan guards this file too.
+        for text in ("see billing:D-12", "per proj:T-1", "other:D-22"):
+            with self.subTest(text=text):
+                (hit,) = self._with().scan(text, "the prompt")
+                self.assertEqual(hit.place, "the prompt line 1")
+                self.assertIn("handle", hit.rule)
+                self.assertNotIn(text.split()[-1], str(hit))
+
+    # -- a project's own bare handles and look-alikes are not cross-project handles -- #
+    def test_not_handles(self) -> None:
+        for text in ("D-12 and T-3", "C-26", "orchard: D-12", "orchard:X-1", "orchard:D-"):
+            with self.subTest(text=text):
+                self.assertEqual(self._with().scan(text, "x"), ())
+
+    # -- an allowed handle passes, exactly: another number or case is still a hit -- #
+    def test_allowed_exactly(self) -> None:
+        patterns = self._with("# placeholders\n" "project:D-3\n")
+        self.assertEqual(patterns.scan("see project:D-3", "x"), ())
+        for text in ("project:D-33", "Project:D-3", "project:T-3"):
+            with self.subTest(text=text):
+                self.assertEqual(len(patterns.scan(text, "x")), 1)
+
+    # -- several allowed lists are one -- #
+    def test_lists_united(self) -> None:
+        patterns = self._with("project:D-3\n", "proj:T-1\n")
+        self.assertEqual(patterns.scan("project:D-3 and proj:T-1", "x"), ())
+
+    # -- every handle on a line is judged: one allowed handle does not cover another -- #
+    def test_each_handle_judged(self) -> None:
+        patterns = self._with("project:D-3\n")
+        self.assertEqual(len(patterns.scan("project:D-3 then billing:D-12", "x")), 1)
+
+    # -- an empty or comment-only list allows none, and is accepted -- #
+    def test_empty_list_allows_none(self) -> None:
+        patterns = self._with("# nothing allowed yet\n")
+        self.assertEqual(len(patterns.scan("project:D-3", "x")), 1)
+
+    # -- refusals: a missing list, or a line that is not a handle (a typo would allow nothing) -- #
+    def test_missing_list_refused(self) -> None:
+        from tailorbird.boundary import load_patterns
+
+        with self.assertRaisesRegex(_error(), "gone.txt"):
+            load_patterns([self.patterns_file], [self.root / "gone.txt"])
+
+    def test_non_handle_line_refused(self) -> None:
+        for line in ("project D-3", "project:D-3 extra", "word"):
+            with self.subTest(line=line):
+                with self.assertRaisesRegex(_error(), r"allowed0.txt line 2"):
+                    self._with(f"# c\n{line}\n")
 
 
 class Guarded(_Files):

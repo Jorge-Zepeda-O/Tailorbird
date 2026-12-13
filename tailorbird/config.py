@@ -17,7 +17,7 @@ from tailorbird.coder import CoderSettings
 from tailorbird.spend import CapConfig, Price, SpendRefused
 from tailorbird.synthesizer import SynthSettings
 
-_TOP = ("monthly_limit_usd", "max_timeout_s", "coder", "summary", "prices", "boundary_patterns")
+_TOP = ("monthly_limit_usd", "max_timeout_s", "coder", "summary", "prices", "boundary_patterns", "allowed_handles")
 _STAGE = ("model", "max_tokens", "thinking_budget", "timeout_s")
 _PRICE = ("input_usd_per_mtok", "output_usd_per_mtok", "max_input_tokens", "as_of", "source")
 
@@ -31,7 +31,9 @@ class Config:
     cap: CapConfig
     coder: CoderSettings
     synth: SynthSettings
-    boundary_patterns: tuple[Path, ...] = ()  # A13: the one optional key; the run line may name more
+    # The optional keys: lists the run line may add to (A13, A15).
+    boundary_patterns: tuple[Path, ...] = ()
+    allowed_handles: tuple[Path, ...] = ()
 
 
 def load_config(path: Path) -> Config:
@@ -51,7 +53,8 @@ def load_config(path: Path) -> Config:
 
 def _parse(data: dict[str, Any], problems: list[str], folder: Path) -> Config | None:
     _keys(data, _TOP, "the file", problems)
-    boundary = _boundary_patterns(data, folder, problems)
+    boundary = _paths(data, "boundary_patterns", folder, problems)
+    allowed = _paths(data, "allowed_handles", folder, problems)
     limit = _decimal(data, "monthly_limit_usd", "the file", problems)
     if limit is not None and limit <= 0:
         problems.append(f"monthly_limit_usd must be above 0, got {limit}")
@@ -62,17 +65,18 @@ def _parse(data: dict[str, Any], problems: list[str], folder: Path) -> Config | 
         return None
     coder, summary = stages["coder"], stages["summary"]
     return Config(cap=CapConfig(monthly_limit_usd=limit, prices=prices, max_timeout_s=float(ceiling)),
-                  coder=CoderSettings(**coder), synth=SynthSettings(**summary), boundary_patterns=boundary)
+                  coder=CoderSettings(**coder), synth=SynthSettings(**summary), boundary_patterns=boundary,
+                  allowed_handles=allowed)
 
 
-def _boundary_patterns(data: dict[str, Any], folder: Path, problems: list[str]) -> tuple[Path, ...]:
+def _paths(data: dict[str, Any], key: str, folder: Path, problems: list[str]) -> tuple[Path, ...]:
     """One path or a list; `~` is the home folder, and a relative path is read from the config's folder."""
-    if "boundary_patterns" not in data:
+    if key not in data:
         return ()
-    raw = data["boundary_patterns"]
+    raw = data[key]
     paths = [raw] if isinstance(raw, str) else raw
     if not isinstance(paths, list) or not paths or not all(isinstance(p, str) and p for p in paths):
-        problems.append(f"boundary_patterns must be a path or a non-empty list of paths, got {raw!r}")
+        problems.append(f"{key} must be a path or a non-empty list of paths, got {raw!r}")
         return ()
     return tuple(folder / Path(p).expanduser() for p in paths)
 

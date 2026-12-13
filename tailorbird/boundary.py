@@ -32,12 +32,13 @@ class BoundaryRefused(ProviderError):
 
 @dataclass(frozen=True)
 class Hit:
+    """`rule` says what matched, never the text it matched."""
+
     place: str
-    pattern_file: Path
-    pattern_line: int
+    rule: str
 
     def __str__(self) -> str:
-        return f"{self.place} (pattern {self.pattern_file} line {self.pattern_line})"
+        return f"{self.place} ({self.rule})"
 
 
 @dataclass(frozen=True)
@@ -47,22 +48,52 @@ class _Pattern:
     regex: re.Pattern[str]
 
 
+# A15: a decision or thread handle of another project (`project:D-3`) points into private docs.
+# The shape is the one the scan hooks use.
+HANDLE = re.compile(r"[A-Za-z0-9_.-]+:[DT]-[0-9]+")
+_HANDLE_RULE = "a cross-project handle not on the allowed list"
+
+
 @dataclass(frozen=True)
 class Patterns:
     entries: tuple[_Pattern, ...]
+    allowed_handles: frozenset[str] = frozenset()
 
     def scan(self, text: str, place: str) -> tuple[Hit, ...]:
-        """Every line of `text` that a pattern matches, named `<place> line <n>`."""
-        return tuple(Hit(f"{place} line {number}", entry.file, entry.line)
-                     for number, line in enumerate(text.splitlines(), start=1)
-                     for entry in self.entries if entry.regex.search(line))
+        """Every line of `text` that a pattern matches, or that cites a handle not allowed, as `<place> line <n>`."""
+        hits: list[Hit] = []
+        for number, line in enumerate(text.splitlines(), start=1):
+            where = f"{place} line {number}"
+            hits += [Hit(where, f"pattern {entry.file} line {entry.line}")
+                     for entry in self.entries if entry.regex.search(line)]
+            hits += [Hit(where, _HANDLE_RULE)
+                     for handle in HANDLE.findall(line) if handle not in self.allowed_handles]
+        return tuple(hits)
 
 
-def load_patterns(paths: Sequence[Path]) -> Patterns:
+def load_patterns(paths: Sequence[Path], allowed: Sequence[Path] = ()) -> Patterns:
+    """The pattern lists as one, and the allowed-handle lists as one. No allowed list allows no handle."""
     if not paths:
         raise BoundaryError("no boundary patterns: name a list with --patterns FILE or boundary_patterns in the "
                             "config; a run without one is refused, never read as clean")
-    return Patterns(tuple(entry for path in paths for entry in _read(Path(path))))
+    return Patterns(tuple(entry for path in paths for entry in _read(Path(path))),
+                    frozenset(handle for path in allowed for handle in _read_handles(Path(path))))
+
+
+def _read_handles(path: Path) -> list[str]:
+    """One handle per line, exactly as cited; a line of any other shape is a typo, and refused."""
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError) as problem:
+        raise BoundaryError(f"boundary: allowed handles {path} cannot be read: {problem}") from None
+    handles = []
+    for number, line in enumerate(lines, start=1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if not HANDLE.fullmatch(line):
+            raise BoundaryError(f"boundary: allowed handles {path} line {number} is not a handle like project:D-3")
+        handles.append(line)
+    return handles
 
 
 def _read(path: Path) -> list[_Pattern]:
