@@ -222,7 +222,8 @@ class OnlyTheGraphIsBorrowed(Pipeline):
     def test_the_package_imports_the_graph_builder_and_nothing_else_of_the_framework(self) -> None:
         import tailorbird
 
-        allowed = {"tailorbird/graph.py": {"langgraph.graph", "langsmith.utils", "langsmith.run_helpers"}}
+        allowed = {"tailorbird/graph.py": {"langgraph.graph", "langsmith.utils", "langsmith.run_helpers"},
+                   "tailorbird/anthropic_provider.py": {"anthropic"}}  # A5: the SDK lives in one file
         package = Path(tailorbird.__file__).parent
         for path in sorted(package.rglob("*.py")):
             name = f"tailorbird/{path.relative_to(package).as_posix()}"

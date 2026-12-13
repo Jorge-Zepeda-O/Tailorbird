@@ -12,13 +12,13 @@ monthly_limit_usd = "1.00"
 # [coder]            # the call that drafts the node's files
 # model = "claude-haiku-5-5"
 # max_tokens =       # covers thinking and answer together on this model
-# thinking_budget =
+# thinking_budget = 0  # the live provider refuses anything else: thinking has no budget of its own here
 # timeout_s =        # at most max_timeout_s
 
 # [summary]          # the call that writes the summary prose
 # model = "claude-haiku-5-5"
-# max_tokens =
-# thinking_budget =
+# max_tokens =       # covers thinking and answer together
+# thinking_budget = 0
 # timeout_s =
 
 # A price has a date and a source, and the maintainer confirms it before it is used.
