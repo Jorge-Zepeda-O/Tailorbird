@@ -17,8 +17,10 @@ import tempfile
 import threading
 from pathlib import Path
 
+# A19: a thread is caught when it starts, not only if it is still alive when the run ends.
 REACHING_OUT = ("socket.connect", "socket.getaddrinfo", "socket.gethostbyname", "socket.sendto",
-                "subprocess.Popen", "os.system", "os.exec", "os.posix_spawn", "os.fork")
+                "subprocess.Popen", "os.system", "os.exec", "os.posix_spawn", "os.fork",
+                "_thread.start_new_thread")
 FRAMEWORK = ("langgraph", "langchain", "langsmith")
 events: list[str] = []
 watching = [False]

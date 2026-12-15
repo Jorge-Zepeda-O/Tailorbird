@@ -111,6 +111,16 @@ class LedgerFile(unittest.TestCase):
                 create_ledger(self.home / inside)
             self.assertFalse((self.home / inside).exists())
 
+    def test_a_worktree_counts_as_a_repository(self) -> None:
+        # A16: in a worktree or a submodule, `.git` is a file that points at the repository.
+        from tailorbird.spend import SpendRefused, create_ledger
+
+        (self.home / "worktree").mkdir()
+        (self.home / "worktree" / ".git").write_text("gitdir: /elsewhere/.git/worktrees/w\n", encoding="utf-8")
+        with self.assertRaises(SpendRefused):
+            create_ledger(self.home / "worktree" / "ledger.jsonl")
+        self.assertFalse((self.home / "worktree" / "ledger.jsonl").exists())
+
 
 class Cap(unittest.TestCase):
     def setUp(self) -> None:

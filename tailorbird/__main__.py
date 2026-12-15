@@ -28,7 +28,7 @@ from tailorbird.boundary import (BoundaryError, BoundaryRefused, GuardedProvider
 from tailorbird.brief import Brief, BriefError
 from tailorbird.coder import MAX_ATTEMPTS, SYSTEM as CODER_SYSTEM, CoderError, ask, check_start
 from tailorbird.config import Config, ConfigError, load_config
-from tailorbird.consequences import ConsequencesError
+from tailorbird.consequences import ConsequencesError, compute_consequences
 from tailorbird.gate import GateError
 from tailorbird.interfaces import brief_for
 from tailorbird.pipeline import RUNNERS, PipelineError, PipelineRun, run_pipeline
@@ -104,7 +104,10 @@ def _run(args: argparse.Namespace) -> int:
     except CoderError as problem:
         raise Refused(str(problem)) from None
     first = _first_request(brief, config)
-    hits = scan_request(patterns, first)
+    # A18: the summary's call also carries the computed facts (dependents' titles, shared files), which the
+    # brief does not; they come from the plan alone, so they are checked here too, before anything is paid.
+    hits = scan_request(patterns, first) + patterns.scan(compute_consequences(plan, brief.id).as_text(),
+                                                         "the plan's facts")
     if hits:
         raise Refused("the brief crosses the boundary; nothing was sent:\n" + describe(hits))
     if args.dry_run:

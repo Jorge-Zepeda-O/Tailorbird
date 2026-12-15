@@ -156,6 +156,22 @@ class BoundedReAsk(Pipeline):
         self.assertEqual(failing.calls, 1)
         self.assertEqual(self._on_disk(), [])
 
+    def test_a_failing_summary_call_is_not_made_again(self) -> None:
+        # A19: "retries nothing" holds at every stage, not only at the coder's first call.
+        class FailsAtTheSummary:
+            calls = 0
+
+            def complete(self, request):
+                self.calls += 1
+                if self.calls == 1:
+                    return FakeProvider([GOOD]).complete(request)
+                raise ProviderError("the service is down")
+
+        failing = FailsAtTheSummary()
+        with self.assertRaises(ProviderError):
+            self._run(provider=failing)
+        self.assertEqual(failing.calls, 2)  # the coder's one call, and the summary's one, never repeated
+
 
 class TheCap(Pipeline):
     def test_every_pass_through_the_coder_is_reserved_and_so_is_the_summary(self) -> None:

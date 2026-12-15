@@ -173,6 +173,14 @@ class ConstantBound(unittest.TestCase):
     def test_elided_past_the_bound_and_names_itself(self) -> None:
         self.assertEqual(self._line(1025), "V = ...  # value not shown: 1025 characters")
 
+    def test_annotated_constants_obey_the_same_bound(self) -> None:
+        # A16: the bound is on the value, whatever the assignment looks like.
+        def line(chars: int) -> str:
+            return _extract(f"V: str = '{'x' * (chars - 2)}'\n").strip()
+
+        self.assertEqual(line(1024), f"V: str = '{'x' * 1022}'")
+        self.assertEqual(line(1025), "V: str = ...  # value not shown: 1025 characters")
+
     def test_a_real_ellipsis_is_not_an_elision(self) -> None:
         self.assertEqual(_extract("V = ...\n").strip(), "V = ...")
 
@@ -233,13 +241,23 @@ class Attached(unittest.TestCase):
             _attach(_brief(), self.source)
         self.assertIn("weaver/load.py", str(caught.exception))
 
+    def test_missing_file_that_is_not_python(self) -> None:
+        # A16: refused like a Python file, not shown as "not Python".
+        (self.source / "README.md").unlink()
+        with self.assertRaises(_error()) as caught:
+            _attach(_brief(), self.source)
+        self.assertIn("README.md", str(caught.exception))
+
     def test_source_not_a_folder(self) -> None:
         with self.assertRaises(_error()):
             _attach(_brief(), self.root / "absent")
 
     def test_path_leaving_the_source(self) -> None:
         (self.root / "outside.py").write_text("def secret() -> None: ...\n", encoding="utf-8")
-        for files in (["../outside.py"], [str(self.root / "outside.py")]):
+        (self.root / "outside.json").write_text("{}\n", encoding="utf-8")
+        # A16: a file that is not Python is refused too, before anything asks what kind of file it is.
+        for files in (["../outside.py"], [str(self.root / "outside.py")],
+                      ["../outside.json"], [str(self.root / "outside.json")]):
             with self.subTest(files[0]):
                 plan = parse_plan({"plan": {"schema": 3, "title": "t"}, "node": [
                     {"id": "A0", "title": "a", "files": files},

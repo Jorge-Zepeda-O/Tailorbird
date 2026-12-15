@@ -131,6 +131,18 @@ class Scanning(_Files):
         self.assertIn("a.txt line 3", text)
         self.assertNotIn(WORD, text.lower())
 
+    # -- A16: every drafted file is scanned, whatever its text, and named by its path in the workspace -- #
+    def test_workspace_drafts_of_any_text_are_scanned_and_named_inside_the_workspace(self) -> None:
+        from tailorbird.boundary import scan_workspace
+
+        workspace = self.root / "run" / "workspace"
+        (workspace / "pkg" / "deep").mkdir(parents=True)
+        (workspace / "pkg" / "deep" / "accents.py").write_text("# café\nplumtree\n", encoding="utf-8")
+        (workspace / "raw.txt").write_bytes(b"\xff\xfe not utf-8\nplumtree\n")
+        (workspace / "plain.py").write_text("plumtree\n", encoding="utf-8")
+        places = [hit.place for hit in scan_workspace(self.patterns, workspace)]
+        self.assertEqual(places, ["pkg/deep/accents.py line 2", "plain.py line 1", "raw.txt line 2"])
+
 
 class Handles(_Files):
     """A15: a cross-project decision handle (`word:D-n`, `word:T-n`) points into private docs.

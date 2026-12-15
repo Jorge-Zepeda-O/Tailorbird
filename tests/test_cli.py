@@ -243,6 +243,9 @@ class Outcomes(Cli):
         self.assertEqual(code, 3)
         self.assertIn("after 2 model call", stderr)
         self.assertIn(str(self.out / "workspace"), stderr)
+        # A16: the run's own ledger is kept beside its output after a failure too, both calls on it.
+        ledger = (self.out / "ledger.jsonl").read_text(encoding="utf-8")
+        self.assertEqual(ledger.count('"event": "reserve"'), 2)
 
 
 class RefusedBeforeAnyCall(Cli):
@@ -668,6 +671,14 @@ class Boundary(Cli):
                     self._plan_with(old, new)
                     code, stdout, stderr = self._main(*mode, *extra)
                     self._refused_at_origin(code, stdout, stderr, "prompt line")
+
+    # -- A18: the word only in a dependent's title, which the summary's facts carry: refused before any call -- #
+    def test_facts_with_the_word_refused(self) -> None:
+        for mode in (("--dry-run",), ("--fake", str(self._answers(GOOD, PROSE)))):  # dry run first: it never makes out/
+            with self.subTest(mode=mode[0]):
+                self._plan_with('title = "v0.1"', 'title = "v0.1 for the plum tree crowd"')
+                code, stdout, stderr = self._main(*mode)
+                self._refused_at_origin(code, stdout, stderr, "the plan's facts line")
 
     # -- the config's list and the run line's list are one: a word on either is caught -- #
     def test_config_and_flag_united(self) -> None:

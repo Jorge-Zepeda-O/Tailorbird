@@ -127,6 +127,9 @@ class StructuralChecks(Stage):
             "no blocks at all": ("I could not do this.", "the answer holds no file block"),
             "block never closed": (good_test + "=== FILE: timer/count.py ===\nx = 1\n",
                                    "file 'timer/count.py' has no END FILE line"),
+            # A16: cut off by the next file's start, not by the end of the answer.
+            "block cut off by the next": ("=== FILE: timer/count.py ===\nx = 1\n" + good_test,
+                                          "file 'timer/count.py' has no END FILE line"),
             "blank path": (good_count + good_test + "=== FILE:   ===\nx\n=== END FILE ===\n",
                            "a file block has no path"),
         }
@@ -292,6 +295,13 @@ class RefusedBeforeAnyCall(Stage):
         message = self._assert_no_call(workspace=self.home / "repo" / "sub" / "run1")
         self.assertIn("repository", message)
 
+    def test_a_workspace_inside_a_worktree_is_refused(self) -> None:
+        # A16: in a worktree or a submodule, `.git` is a file that points at the repository.
+        (self.home / "worktree").mkdir()
+        (self.home / "worktree" / ".git").write_text("gitdir: /elsewhere/.git/worktrees/w\n", encoding="utf-8")
+        message = self._assert_no_call(workspace=self.home / "worktree" / "run1")
+        self.assertIn("repository", message)
+
     def test_a_node_that_declares_no_files_is_refused(self) -> None:
         message = self._assert_no_call(brief=_brief(files=()))
         self.assertIn("declares no files", message)
@@ -312,6 +322,22 @@ class NothingRuns(Stage):
         for banned in ("subprocess", "os.system", "exec(", "eval(", "importlib", "runpy", "chmod"):
             with self.subTest(banned=banned):
                 self.assertNotIn(banned, source)
+
+
+class WriteTimeLanding(Stage):
+    """A16: the writer's own check, behind the path checks. Nothing reaches it through the stage
+    today, so it is called directly: a declared path that would land outside is refused there too."""
+
+    def test_a_path_landing_outside_the_workspace_is_refused_when_writing(self) -> None:
+        from tailorbird.coder import CoderError, _Block, _write
+
+        for path in ("../outside.py", "timer/../../outside.py"):
+            with self.subTest(path=path):
+                workspace = self.home / path.replace("/", "_").replace(".", "d")
+                with self.assertRaises(CoderError) as caught:
+                    _write(workspace, (path,), (_Block(path, "x = 1\n", closed=True),))
+                self.assertIn("outside the workspace", str(caught.exception))
+                self.assertFalse((self.home / "outside.py").exists())
 
 
 if __name__ == "__main__":

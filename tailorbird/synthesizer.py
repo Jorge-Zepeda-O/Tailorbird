@@ -26,7 +26,10 @@ Say what the files do, how the review should start, and what the change affects.
 Use only the facts you are given: name no file and no plan node that is not in them.
 Plain prose, no headings, at most 150 words."""
 
-_EDGE_PUNCTUATION = "()[]{}<>\"'`,.;:!?*"
+# A17: names are found as runs of the characters a node id or a path is made of, so punctuation
+# anywhere in a word (`A9's`, `x.py:12`, `A9—and`) ends a name instead of hiding it.
+_NAME_RUN = re.compile(r"[\w./~#-]+")
+_RUN_EDGES = "./-"
 
 
 class SynthError(ValueError):
@@ -108,13 +111,17 @@ def _unknown_names(prose: str, known: frozenset[str], plan: Plan) -> tuple[str, 
     id_shapes = {_shape(node_id) for node_id in ids}
     plan_files = {file for node in plan.nodes for file in node.files}
     endings = {"." + file.rsplit(".", 1)[1] for file in plan_files | known if "." in file}
+    def looks_like_a_file(word: str) -> bool:
+        return word in plan_files or any(word.endswith(ending) for ending in endings)
+
     found: dict[str, None] = {}
-    for raw in prose.split():
-        word = raw.strip(_EDGE_PUNCTUATION)
-        looks_like_a_node = word in ids or _shape(word) in id_shapes
-        looks_like_a_file = word in plan_files or any(word.endswith(ending) for ending in endings)
-        if word and word not in known and (looks_like_a_node or looks_like_a_file):
-            found[word] = None
+    for run in _NAME_RUN.findall(prose):
+        name = run.split("#")[0].strip(_RUN_EDGES)  # `x.py#L3` names x.py
+        # A path is one name; anything else joined by slashes (`A9/B7`) is several.
+        for word in [name] if looks_like_a_file(name) else name.split("/"):
+            looks_like_a_node = word in ids or _shape(word) in id_shapes
+            if word and word not in known and (looks_like_a_node or looks_like_a_file(word)):
+                found[word] = None
     return tuple(found)
 
 

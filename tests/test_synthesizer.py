@@ -138,6 +138,13 @@ class ThePostCheck(Stage):
             "small-letter words with digits": ("Use utf8 at x2 speed.", ()),
             "a bare file ending": ("Every .py file here is new.", ()),
             "nothing named": ("It counts ticks.", ()),
+            # A17: a name joined to punctuation that is not at the word's edge.
+            "a possessive": ("A9's change is large.", ("A9",)),
+            "two nodes joined by a slash": ("A9/B7 together.", ("A9", "B7")),
+            "a dash between words": ("A9—and more.", ("A9",)),
+            "a line number": ("See timer/ghost.py:12 first.", ("timer/ghost.py",)),
+            "an anchor": ("See timer/ghost.py#L3 first.", ("timer/ghost.py",)),
+            "known names in the same shapes": ("A1's files, A0/A2, timer/count.py:3 and timer/count.py#L1.", ()),
         }
         for label, (prose, expected) in cases.items():
             with self.subTest(case=label):
