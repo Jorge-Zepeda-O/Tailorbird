@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -38,7 +39,8 @@ class Request:
             (not self.prompt.strip(), "the prompt is blank"),
             (self.max_tokens <= 0, f"max_tokens must be above 0, got {self.max_tokens}"),
             (self.thinking_budget < 0, f"thinking_budget cannot be negative, got {self.thinking_budget}"),
-            (self.timeout_s <= 0, f"timeout_s must be above 0, got {self.timeout_s}"),
+            (not math.isfinite(self.timeout_s) or self.timeout_s <= 0,
+             f"timeout_s must be a finite number above 0, got {self.timeout_s}"),
         ) if failed]
         if problems:
             raise ProviderError("request refused: " + "; ".join(problems))

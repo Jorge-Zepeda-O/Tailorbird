@@ -70,10 +70,17 @@ class TheCall(Stage):
     def test_the_model_is_given_the_brief_the_files_the_gate_and_the_facts(self) -> None:
         self._run("A short summary.")
         prompt = self.provider.requests[0].prompt
-        for expected in (self.brief.as_text(), self.gate.as_text(), self.facts.as_text(),
+        for expected in (self.brief.as_text(), self.gate.as_text(local=False), self.facts.as_text(),
                          "timer/count.py", "unmistakable-count-body", "unmistakable-test-body"):
             with self.subTest(expected=expected[:30]):
                 self.assertIn(expected, prompt)
+
+    # -- A25: the workspace's local path never goes to the model -- #
+    def test_the_workspace_path_is_not_sent(self) -> None:
+        self._run("A short summary.")
+        prompt = self.provider.requests[0].prompt
+        self.assertNotIn(str(self.gate.workspace), prompt)
+        self.assertNotIn("WORKSPACE:", prompt)
 
     def test_only_the_files_the_coder_wrote_are_read(self) -> None:
         (self.coded.workspace / "stray.py").write_text("unmistakable-stray-body")
@@ -104,7 +111,7 @@ class TheFacts(Stage):
     def test_the_facts_section_holds_the_written_files_the_gate_and_the_consequences(self) -> None:
         facts_text = self._run("A short summary.").facts_text
         for expected in ("WRITTEN:\n- timer/count.py\n- tests/test_count.py",
-                         self.gate.as_text().strip(), self.facts.as_text().strip()):
+                         self.gate.as_text(local=False).strip(), self.facts.as_text().strip()):
             with self.subTest(expected=expected[:30]):
                 self.assertIn(expected, facts_text)
 
@@ -180,7 +187,7 @@ class AsText(Stage):
     def test_the_prose_is_labelled_as_model_written_and_the_facts_as_computed(self) -> None:
         text = self._run("It counts ticks.").as_text()
         for expected in ("SUMMARY of A1: Tick counter",
-                         "(written by a model; check it against the facts below)\nIt counts ticks.",
+                         "(written by a model; check it against the facts below)\n> It counts ticks.",
                          "FACTS (computed from the plan and the workspace; no model wrote these)\nWRITTEN:"):
             with self.subTest(expected=expected[:30]):
                 self.assertIn(expected, text)

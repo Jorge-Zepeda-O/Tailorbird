@@ -391,6 +391,11 @@ class LiveRun(Cli):
             del os.environ[name]
         os.environ["TAILORBIRD_API_KEY"] = "sk-test-not-a-real-key-0000"
         self.ledger = self.user_home / ".local" / "state" / "tailorbird" / "ledger.jsonl"
+        # A24: a live run never creates its ledger; `init-ledger` does, once, as a person would.
+        from tailorbird.__main__ import main
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["init-ledger"]), 0)
         self.config.write_text(CONFIG.replace("thinking_budget = 1000", "thinking_budget = 0"), encoding="utf-8")
         self.sent = []
         self.replies = []
@@ -445,7 +450,28 @@ class LiveRun(Cli):
         self.assertEqual(code, 2, stderr)
         self.assertIn("boundary", stderr)
         self.assertEqual(self.sent, [])
+        self.assertEqual(self._events(), [])  # nothing was reserved
+
+    # -- A24: no ledger, no call; a live run never starts a fresh month by itself -- #
+    def test_missing_ledger_refused(self) -> None:
+        self.ledger.unlink()  # the test's own file, made by setUp
+        code, _, stderr = self._live(GOOD, PROSE)
+        self.assertEqual(code, 2, stderr)
+        self.assertIn("init-ledger", stderr)
+        self.assertEqual(self.sent, [])
         self.assertFalse(self.ledger.exists())
+
+    # -- A24: init-ledger creates the ledger once and never replaces it -- #
+    def test_init_ledger_never_replaces(self) -> None:
+        from tailorbird.__main__ import main
+
+        self._live(GOOD, PROSE)
+        before = self.ledger.read_text(encoding="utf-8")
+        with contextlib.redirect_stderr(io.StringIO()) as stderr:
+            code = main(["init-ledger"])
+        self.assertEqual(code, 2, stderr.getvalue())
+        self.assertIn("already exists", stderr.getvalue())
+        self.assertEqual(self.ledger.read_text(encoding="utf-8"), before)
 
     # -- A13: a live draft carrying the word is never sent back for its summary -- #
     def test_boundary_guards_every_live_call(self) -> None:

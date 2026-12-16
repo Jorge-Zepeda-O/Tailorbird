@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import tempfile
 from decimal import ROUND_UP, Decimal
@@ -24,7 +25,8 @@ from pathlib import Path
 from weaver import Plan, PlanError, load_plan
 
 from tailorbird.boundary import (BoundaryError, BoundaryRefused, GuardedProvider, Hit, Patterns, describe,
-                                 load_patterns, scan_request, scan_workspace)
+                                 hidden_characters, hidden_in_workspace, load_patterns, scan_request,
+                                 scan_workspace)
 from tailorbird.brief import Brief, BriefError
 from tailorbird.coder import MAX_ATTEMPTS, SYSTEM as CODER_SYSTEM, CoderError, ask, check_start
 from tailorbird.config import Config, ConfigError, load_config
@@ -47,6 +49,8 @@ class Refused(Exception):
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
+        if args.command == "init-ledger":
+            return _init_ledger()
         return _run(args)
     except Refused as refused:
         print(f"tailorbird: refused, no model was asked: {refused}", file=sys.stderr)
@@ -82,7 +86,20 @@ def _parser() -> argparse.ArgumentParser:
                      help="scripted answers, a JSON list of strings, on a ledger of the run's own")
     run.add_argument("--dry-run", action="store_true",
                      help="show the first call and the worst-case cost; ask nothing, write nothing")
+    commands.add_parser("init-ledger", help="create the empty ledger of live runs, once; never replaces one")
     return parser
+
+
+def _init_ledger() -> int:
+    """A24: the one way a live ledger comes to exist. A live run never creates one, so a ledger that was
+    deleted, moved or lost cannot quietly start the month again at $0: no ledger, no call."""
+    ledger = default_ledger_path()
+    try:
+        create_ledger(ledger)
+    except ProviderError as problem:
+        raise Refused(str(problem)) from None
+    print(f"tailorbird: ledger created: {ledger}")
+    return 0
 
 
 def _run(args: argparse.Namespace) -> int:
@@ -97,7 +114,7 @@ def _run(args: argparse.Namespace) -> int:
                          [*config.allowed_handles, *args.allowed_handles])
     plan, brief = _brief(args.plan, args.node, args.source)
     out = Path(args.out)
-    if out.exists():
+    if os.path.lexists(out):  # a dangling link exists too: writing through it would fail after a paid call
         raise Refused(f"{out} already exists; a run only writes into a new folder")
     try:
         check_start(brief, out / "workspace")
@@ -188,10 +205,12 @@ def _live_run(plan: Plan, brief: Brief, out: Path, config: Config, runner: str, 
             raise Refused(f"[{name}] thinking_budget is {stage.thinking_budget}; the live models take no thinking "
                           f"budget, their thinking counts toward max_tokens. Set it to 0.")
     ledger = default_ledger_path()
+    if not ledger.is_file():
+        raise Refused(f"no ledger at {ledger}: a live run never starts a fresh month by itself. If this is the "
+                      f"first live run on this machine, create it with `python -m tailorbird init-ledger`; if a "
+                      f"ledger existed, restore it first")
     try:
         provider = GuardedProvider(live.anthropic_provider(ledger, config.cap), patterns)
-        if not ledger.exists():
-            create_ledger(ledger)
     except ProviderError as problem:
         raise Refused(str(problem)) from None
     return _execute(plan, brief, out, config, runner, provider, "live", ledger, own_ledger=False, source=source,
@@ -204,7 +223,7 @@ def _execute(plan: Plan, brief: Brief, out: Path, config: Config, runner: str, p
     try:
         run = run_pipeline(plan, brief.id, out / "workspace", provider, config.coder, config.synth, runner,
                            source=source)
-    except _STAGE_ERRORS as problem:
+    except (*_STAGE_ERRORS, OSError) as problem:  # A26: a file error after a call is a failure, not a traceback
         if not provider.passed:
             raise Refused(str(problem)) from None
         if own_ledger:
@@ -216,15 +235,18 @@ def _execute(plan: Plan, brief: Brief, out: Path, config: Config, runner: str, p
         return _no_summary(run)
     summary = run.summary.as_text()
     crossed = scan_workspace(patterns, out / "workspace") + patterns.scan(summary, "the summary")
-    _write(out / "gate.txt", run.gate.as_text() + _boundary_section(crossed, patterns))
+    hidden = hidden_in_workspace(out / "workspace") + hidden_characters(summary, "the summary")
+    _write(out / "gate.txt", run.gate.as_text() + _boundary_section(crossed, patterns) + _hidden_section(hidden))
     _write(out / "summary.txt", summary)
     if own_ledger:
         _keep(ledger, out)
     calls = provider.passed
-    if crossed:
-        print(f"tailorbird: {brief.id}: the output crosses the boundary after {calls} model call"
-              f"{'s' * (calls != 1)}; the gate fails. Read before passing anything on:\n{describe(crossed)}\n"
-              f"gate: {out / 'gate.txt'}", file=sys.stderr)
+    if crossed or hidden:
+        what = " and ".join(name for name, found in (("crosses the boundary", crossed),
+                                                     ("holds text that does not show as itself", hidden)) if found)
+        print(f"tailorbird: {brief.id}: the output {what} after {calls} model call"
+              f"{'s' * (calls != 1)}; the gate fails. Read before passing anything on:\n"
+              f"{describe(crossed + hidden)}\ngate: {out / 'gate.txt'}", file=sys.stderr)
         return 3
     shown = f"ledger of this run: {out / 'ledger.jsonl'}" if own_ledger else f"ledger (every live run): {ledger}"
     print(f"tailorbird: {brief.id} {brief.title}: summary written "
@@ -250,6 +272,14 @@ def _boundary_section(hits: tuple[Hit, ...], patterns: Patterns) -> str:
                + describe(hits) + "\n"
     count = len(patterns.entries)
     return f"\nBOUNDARY: clean (the drafted files and the summary, against {count} pattern{'s' * (count != 1)})\n"
+
+
+def _hidden_section(hits: tuple[Hit, ...]) -> str:
+    if not hits:
+        return "HIDDEN TEXT: none (every character in the drafted files and the summary shows as itself)\n"
+    return ("HIDDEN TEXT: FAILED. These lines hold characters that do not show as themselves (bidi controls, "
+            "terminal escapes, a bare carriage return, zero-width characters), so what you read is not what "
+            "runs. Open them in a hex view before trusting anything:\n" + describe(hits) + "\n")
 
 
 def _keep(ledger: Path, out: Path) -> None:

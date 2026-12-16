@@ -7,6 +7,7 @@ would be refused at its first call is refused before it starts.
 
 from __future__ import annotations
 
+import math
 import tomllib
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -174,8 +175,9 @@ def _number(table: dict[str, Any], key: str, where: str, problems: list[str]) ->
     if not _present(table, key, where, problems):
         return None
     raw = table[key]
-    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or raw <= 0:
-        problems.append(f"{where}: {key} must be a number of seconds above 0, got {raw!r}")
+    # A26: TOML reads `inf` and `nan` as floats; neither bounds anything, and a NaN passes every comparison.
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw) or raw <= 0:
+        problems.append(f"{where}: {key} must be a finite number of seconds above 0, got {raw!r}")
         return None
     return raw
 

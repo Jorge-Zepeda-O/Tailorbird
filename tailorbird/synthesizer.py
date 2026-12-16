@@ -60,7 +60,9 @@ class Summary:
     usage: Usage
 
     def as_text(self) -> str:
-        prose = "(no summary: the model refused)" if self.refused else self.prose
+        # A25: every line the model wrote is quoted, so prose can never pose as a FACTS or THEN VERIFY section.
+        prose = ("(no summary: the model refused)" if self.refused
+                 else "\n".join(f"> {line}" if line else ">" for line in self.prose.splitlines()))
         if self.truncated:
             prose += "\n(the summary was cut off at the output limit)"
         sections = [f"SUMMARY of {self.node_id}: {self.title}\n"
@@ -97,7 +99,9 @@ def synthesize(plan: Plan, brief: Brief, coded: CoderResult, gate: GateReport,
 
 def _facts_text(coded: CoderResult, gate: GateReport, facts: Consequences) -> str:
     written = "WRITTEN:\n" + "\n".join(f"- {path}" for path in coded.written)
-    return "\n\n".join([written, gate.as_text().strip(), facts.as_text().strip()]) + "\n"
+    # A25: without the workspace line, which names a local path (the home folder, the folder layout) that
+    # has no business in a request, and which the up-front boundary check could not see.
+    return "\n\n".join([written, gate.as_text(local=False).strip(), facts.as_text().strip()]) + "\n"
 
 
 def _unknown_names(prose: str, known: frozenset[str], plan: Plan) -> tuple[str, ...]:

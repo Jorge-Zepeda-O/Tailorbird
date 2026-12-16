@@ -127,7 +127,7 @@ class CappedProvider:
         price = self._config.prices.get(request.model)
         if price is None:
             raise SpendRefused(f"no price is configured for model {request.model!r}")
-        if request.timeout_s > self._config.max_timeout_s:
+        if not request.timeout_s <= self._config.max_timeout_s:  # written so a NaN on either side refuses
             raise SpendRefused(f"timeout {request.timeout_s}s is above the ceiling of "
                                f"{self._config.max_timeout_s}s")
         if input_token_bound(request) > price.max_input_tokens:

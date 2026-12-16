@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tailorbird"
-version = "0.0.0"
+version = "0.1.1"
 description = "Turns one node of a Weaver plan into draft code and a summary grounded in the plan graph."
 readme = "README.md"
 requires-python = ">=3.11"

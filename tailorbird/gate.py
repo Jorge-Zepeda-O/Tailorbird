@@ -33,19 +33,23 @@ class GateReport:
     plan_problems: tuple[str, ...]
     plan_notes: tuple[str, ...]
 
-    def as_text(self) -> str:
+    def as_text(self, *, local: bool = True) -> str:
+        """`local=False` leaves out the workspace's path, for text that goes to a model."""
         verify = self.verify or (f"(the plan names no check for {self.node_id}: "
                                  f"decide one before running anything)")
         count = len(self.plan_problems)
         checks = "clean" if not count else f"{count} problem{'s' * (count != 1)}\n" + _bullets(self.plan_problems)
-        sections = [
-            f"GATE (manual) for {self.node_id}: nothing in the workspace has been run.",
-            f"WORKSPACE: {self.workspace}",
-            "READ FIRST:\n" + (_bullets(self.files) or "(the workspace holds no files)"),
-        ]
+        sections = [f"GATE (manual) for {self.node_id}: nothing in the workspace has been run."]
+        if local:
+            sections.append(f"WORKSPACE: {self.workspace}")
+        sections.append("READ FIRST:\n" + (_bullets(self.files) or "(the workspace holds no files)"))
         if self.links:
             sections.append("LINKS (not followed; look before trusting):\n" + _bullets(self.links))
-        sections += [f"THEN VERIFY: {verify}", f"PLAN CHECKS: {checks}"]
+        # A25: the command is the plan's, and running it runs the drafted tests too.
+        sections += [f"THEN VERIFY: {verify}\n"
+                     f"(This command comes from the plan, not from Tailorbird: read it before you run it. Running "
+                     f"it runs the drafted tests, so run it in a shell that does not hold the API key.)",
+                     f"PLAN CHECKS: {checks}"]
         if self.plan_notes:
             sections.append("PLAN NOTES:\n" + _bullets(self.plan_notes))
         return "\n\n".join(sections) + "\n"

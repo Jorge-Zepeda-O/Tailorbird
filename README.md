@@ -8,7 +8,7 @@ A run leaves you three things to read:
 
 | File | What it is |
 |---|---|
-| `gate.txt` | Read this first: the command that checks the drafted code, for you to run once you have read the code. |
+| `gate.txt` | Read this first: the command that checks the drafted code, for you to run once you have read the code, and whether the drafts hold any text that doesn't show as itself. |
 | `workspace/` | The drafted files. Tailorbird never runs them. |
 | `summary.txt` | What was built, and what depends on it, straight from the plan. |
 
@@ -59,7 +59,8 @@ Tailorbird is privacy-focused: **a run with no list, a missing list or an empty 
 
 ```sh
 python -m tailorbird run plan.toml A3 --out ~/runs/a3 --dry-run
-python -m tailorbird run plan.toml A3 --out ~/runs/a3 --live
+python -m tailorbird init-ledger    # once, before the first live run
+TAILORBIRD_API_KEY=… python -m tailorbird run plan.toml A3 --out ~/runs/a3 --live
 ```
 
 Start with `--dry-run`: it prints the first call in full and its worst-case cost, and asks nothing. `--live` asks the real model. `--fake ANSWERS.json` runs the whole pipeline on scripted answers instead, at no cost.
@@ -77,13 +78,17 @@ Exit codes: `0` a summary was written · `1` the run ended without one · `2` re
 | `--allowed-handles FILE` | Cross-project handles such as `other:D-22` are refused, since they point into another project's private documents. List the few that may pass, one per line. Repeatable, and joined with the config's `allowed_handles`. |
 | `--runner plain\|langgraph` | `plain` by default. The LangGraph runner refuses to run while its tracing is switched on, since tracing would send each step to an outside service. |
 
-**About the key and the money.** `--live` reads the key from `TAILORBIRD_API_KEY` only, never from the provider's standard variable, so no other tool on your machine can spend it by accident. Every live call is recorded in `~/.local/state/tailorbird/ledger.jsonl`, and the cap refuses any call whose worst case would go over the month's limit. A thinking budget other than 0 is refused, because on these models thinking already counts toward `max_tokens`.
+**About the key and the money.** `--live` reads the key from `TAILORBIRD_API_KEY` only, never from the provider's standard variable, so no other tool on your machine can spend it by accident. Set it for the command alone, as above, rather than exporting it: the check command in `gate.txt` runs the drafted tests, and anything running in a shell that holds the key can read it. Every live call is recorded in `~/.local/state/tailorbird/ledger.jsonl`, and the cap refuses any call whose worst case would go over the month's limit. `init-ledger` creates that ledger once; a live run never does, so a ledger that was deleted or lost can't quietly start the month again at zero. A thinking budget other than 0 is refused, because on these models thinking already counts toward `max_tokens`.
 
-**About the boundary check.** Before anything is sent, everything the run could send is checked: the brief, the facts computed from the plan, and the plan's own checks. A word split across two lines is caught too. A draft that carries a listed word is never sent back for its summary, and a summary that carries one fails the gate. Reports name the place and the pattern's line, never the word itself.
+**About the boundary check.** Before anything is sent, everything the run could send is checked: the brief, the facts computed from the plan, and the plan's own checks. Your run folder's path is never sent at all. A word is caught as a reader would read it: split across two lines, in other Unicode forms, with invisible characters inside it, or with a different dash. A draft that carries a listed word is never sent back for its summary, and a summary that carries one fails the gate. Reports name the place and the pattern's line, never the word itself. A pattern line that starts or ends with a space is refused, since nobody would see that space being required.
+
+**About reading the drafts.** The gate fails when a draft or the summary holds characters that don't show as themselves: bidi controls (the "Trojan Source" trick), terminal escapes, a bare carriage return, zero-width characters. Each is named by file, line and code point, because what you read has to be what runs. The summary's prose is quoted line by line, so it can't pose as one of the computed sections, and `gate.txt` reminds you that the check command comes from the plan: read it before you run it.
 
 ## How it's tested
 
-There are 365 tests, and none of them call a model: the live provider is tested against a stub of the API. Each part's tests went through mutation testing, where plausible bugs are planted one at a time to check that the tests catch them. Before this release the whole suite was attacked again on purpose, asking what code could pass every test and still be wrong. Every gap that turned up got a test that is shown to catch it.
+There are 382 tests, and none of them call a model: the live provider is tested against a stub of the API. Each part's tests went through mutation testing, where plausible bugs are planted one at a time to check that the tests catch them. Before v0.1.0 the whole suite was attacked again on purpose, asking what code could pass every test and still be wrong. Every gap that turned up got a test that is shown to catch it.
+
+Version 0.1.1 is the day-0 patch from a break-in attempt: a fresh reviewer fed it hostile plans, configs and model answers, looking for input that defeats the spend cap, the boundary check or the gate while every test still passes. Nothing broke outright. Four promises turned out weaker than stated, and they are fixed now: hidden text in drafts, a listed word in another form, a lost ledger, and the run folder's path in requests. Each fix has a test that is shown to catch the bug it closes.
 
 ## How it's written
 
