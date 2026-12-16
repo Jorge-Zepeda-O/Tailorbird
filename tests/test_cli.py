@@ -680,6 +680,18 @@ class Boundary(Cli):
                 code, stdout, stderr = self._main(*mode)
                 self._refused_at_origin(code, stdout, stderr, "the plan's facts line")
 
+    # -- A20: the word only in an unrelated overlap's reason, which the gate's text carries: refused before any call -- #
+    def test_plan_checks_with_the_word_refused(self) -> None:
+        unrelated = "".join(f'\n[[node]]\nid = "{n}"\ntitle = "{n}"\ngroup = "{g}"\nscope = "L"\namount = "1"\n'
+                            f'complexity = "T"\nfiles = ["other/shared.py"]\n' for n, g in (("B1", "x"), ("B2", "y")))
+        overlap = ('\n[[overlap]]\nfile = "other/shared.py"\nnodes = ["B1", "B2"]\n'
+                   'reason = "both only read the plum tree table"\n')
+        for mode in (("--dry-run",), ("--fake", str(self._answers(GOOD, PROSE)))):  # dry run first: it never makes out/
+            with self.subTest(mode=mode[0]):
+                self.plan.write_text(PLAN + unrelated + overlap, encoding="utf-8")
+                code, stdout, stderr = self._main(*mode)
+                self._refused_at_origin(code, stdout, stderr, "the plan's checks line")
+
     # -- the config's list and the run line's list are one: a word on either is caught -- #
     def test_config_and_flag_united(self) -> None:
         (self.home / "config_list.txt").write_text("quince\n", encoding="utf-8")

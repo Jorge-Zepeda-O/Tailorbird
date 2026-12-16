@@ -131,6 +131,20 @@ class Scanning(_Files):
         self.assertIn("a.txt line 3", text)
         self.assertNotIn(WORD, text.lower())
 
+    # -- A21: a name split across two adjacent lines is a hit naming both lines -- #
+    def test_split_across_lines(self) -> None:
+        cases = {
+            "bare": ("ok\nsee plum\ntree here\n", ["the prompt lines 2-3"]),
+            "behind comment markers": ("# see plum\n# tree here\n", ["the prompt lines 1-2"]),
+            "in a docstring": ('    """Plum\n    tree."""\n', ["the prompt lines 1-2"]),
+            "a hit inside one line is not reported again": ("plumtree\ntree\n", ["the prompt line 1"]),
+            "a blank line between is no hit": ("plum\n\ntree\n", []),
+            "nothing to join": ("plum and\napple tree\n", []),
+        }
+        for label, (text, places) in cases.items():
+            with self.subTest(case=label):
+                self.assertEqual([h.place for h in self.patterns.scan(text, "the prompt")], places)
+
     # -- A16: every drafted file is scanned, whatever its text, and named by its path in the workspace -- #
     def test_workspace_drafts_of_any_text_are_scanned_and_named_inside_the_workspace(self) -> None:
         from tailorbird.boundary import scan_workspace

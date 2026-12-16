@@ -61,7 +61,7 @@ def manual_gate(plan: Plan, node_id: str, workspace: Path) -> GateReport:
     if not workspace.is_dir():
         raise GateError(f"workspace {workspace} is not a folder")
     files, links = _names(workspace)
-    problems, notes = _plan_checks(plan)
+    problems, notes = plan_checks(plan)
     return GateReport(node_id=node.id, workspace=workspace, verify=node.verify.strip(),
                       files=files, links=links, plan_problems=problems, plan_notes=notes)
 
@@ -81,8 +81,11 @@ def _names(workspace: Path) -> tuple[tuple[str, ...], tuple[str, ...]]:
     return tuple(sorted(files)), tuple(sorted(links))
 
 
-def _plan_checks(plan: Plan) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Weaver's own verdict on the plan, split the way its strict build splits it."""
+def plan_checks(plan: Plan) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Weaver's own verdict on the plan, split the way its strict build splits it.
+
+    Plan-only, so it can be known before any run: the boundary check reads it up front (A20).
+    """
     problems: list[str] = []
     notes: list[str] = []
     for overlap in overlaps(plan):

@@ -52,6 +52,8 @@ class _Pattern:
 # The shape is the one the scan hooks use.
 HANDLE = re.compile(r"[A-Za-z0-9_.-]+:[DT]-[0-9]+")
 _HANDLE_RULE = "a cross-project handle not on the allowed list"
+# The indent and comment markers a wrapped line starts with (`#`, `//`, `*`, `--`, `;`).
+_CONTINUATION = re.compile(r"^[\s#/*;-]*")
 
 
 @dataclass(frozen=True)
@@ -60,14 +62,26 @@ class Patterns:
     allowed_handles: frozenset[str] = frozenset()
 
     def scan(self, text: str, place: str) -> tuple[Hit, ...]:
-        """Every line of `text` that a pattern matches, or that cites a handle not allowed, as `<place> line <n>`."""
+        """Every line of `text` that a pattern matches, or that cites a handle not allowed, as `<place> line <n>`;
+        and every pair of adjacent lines a pattern matches only when joined, as `<place> lines <n>-<n+1>`."""
         hits: list[Hit] = []
-        for number, line in enumerate(text.splitlines(), start=1):
+        lines = text.splitlines()
+        for number, line in enumerate(lines, start=1):
             where = f"{place} line {number}"
             hits += [Hit(where, f"pattern {entry.file} line {entry.line}")
                      for entry in self.entries if entry.regex.search(line)]
             hits += [Hit(where, _HANDLE_RULE)
                      for handle in HANDLE.findall(line) if handle not in self.allowed_handles]
+            # A21: a name wrapped onto the next line, as a comment or docstring does it. The pair is read
+            # joined by one space, the next line without its indent or comment markers; it counts only
+            # when neither line matches the same pattern alone, so no hit is reported twice.
+            if number < len(lines):
+                following = lines[number]
+                joined = f"{line.rstrip()} {_CONTINUATION.sub('', following)}"
+                hits += [Hit(f"{place} lines {number}-{number + 1}", f"pattern {entry.file} line {entry.line}")
+                         for entry in self.entries
+                         if entry.regex.search(joined)
+                         and not entry.regex.search(line) and not entry.regex.search(following)]
         return tuple(hits)
 
 

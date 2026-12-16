@@ -29,7 +29,7 @@ from tailorbird.brief import Brief, BriefError
 from tailorbird.coder import MAX_ATTEMPTS, SYSTEM as CODER_SYSTEM, CoderError, ask, check_start
 from tailorbird.config import Config, ConfigError, load_config
 from tailorbird.consequences import ConsequencesError, compute_consequences
-from tailorbird.gate import GateError
+from tailorbird.gate import GateError, plan_checks
 from tailorbird.interfaces import brief_for
 from tailorbird.pipeline import RUNNERS, PipelineError, PipelineRun, run_pipeline
 from tailorbird.provider import FakeProvider, ProviderError, Request, Response, Usage
@@ -106,10 +106,13 @@ def _run(args: argparse.Namespace) -> int:
     first = _first_request(brief, config)
     # A18: the summary's call also carries the computed facts (dependents' titles, shared files), which the
     # brief does not; they come from the plan alone, so they are checked here too, before anything is paid.
-    hits = scan_request(patterns, first) + patterns.scan(compute_consequences(plan, brief.id).as_text(),
-                                                         "the plan's facts")
+    # A20: so does the gate's text, whose plan checks quote every overlap's groups and free-text reason.
+    checked = "\n".join(line for lines in plan_checks(plan) for line in lines)
+    hits = (scan_request(patterns, first)
+            + patterns.scan(compute_consequences(plan, brief.id).as_text(), "the plan's facts")
+            + patterns.scan(checked, "the plan's checks"))
     if hits:
-        raise Refused("the brief crosses the boundary; nothing was sent:\n" + describe(hits))
+        raise Refused("the plan's text crosses the boundary; nothing was sent:\n" + describe(hits))
     if args.dry_run:
         _dry_run(brief, first, config, args.runner)
         return 0
