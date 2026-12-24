@@ -226,6 +226,146 @@ class ReAsk(Stage):
         self.assertEqual(ledger.read_text().count('"event": "reserve"'), 2)
 
 
+def _question(spec="Count ticks.", readings=("from zero", "from one"), taken="from zero",
+              files="timer/count.py") -> str:
+    listed = "".join(f"- {reading}\n" for reading in readings)
+    return (f"=== QUESTION ===\nSPEC: {spec}\nREADINGS:\n{listed}TAKEN: {taken}\nFILES: {files}\n"
+            f"=== END QUESTION ===\n")
+
+
+class Questions(Stage):
+    """A30: an answer may hold up to three questions beside its files. Such an answer is an ask."""
+
+    def _check(self, answer, brief=None):
+        from tailorbird.coder import check
+
+        return check(brief or _brief(), answer if isinstance(answer, Response)
+                     else Response(answer, Usage(1, 1, 0)))
+
+    def test_one_to_three_questions_make_the_answer_an_ask(self) -> None:
+        for count in (1, 2, 3):
+            for label, files in (("with files", _good()), ("with some files", _block("timer/count.py")),
+                                 ("with no file", "")):
+                with self.subTest(questions=count, case=label):
+                    attempt = self._check(files + _question() * count)
+                    self.assertEqual((attempt.problems, attempt.asked, len(attempt.questions)), ((), True, count))
+
+    def test_an_answer_without_questions_is_not_an_ask(self) -> None:
+        attempt = self._check(_good())
+        self.assertEqual((attempt.ok, attempt.asked, attempt.questions), (True, False, ()))
+
+    def test_the_four_parts_are_read(self) -> None:
+        (question,) = self._check(_good() + _question(files="timer/count.py, tests/test_count.py")).questions
+        self.assertEqual((question.spec, question.readings, question.taken, question.files),
+                         ("Count ticks.", ("from zero", "from one"), "from zero", DECLARED))
+
+    def test_parts_may_run_over_several_lines(self) -> None:
+        text = ("=== QUESTION ===\r\nSPEC: Count\n  ticks.\nREADINGS:\n- from zero,\n  as arrays do\n- from one\n"
+                "TAKEN:\nfrom zero\nFILES:\n- timer/count.py\n- `tests/test_count.py`\n=== END QUESTION ===\r\n")
+        (question,) = self._check(text).questions
+        self.assertEqual((question.spec, question.readings, question.taken, question.files),
+                         ("Count ticks.", ("from zero, as arrays do", "from one"), "from zero", DECLARED))
+
+    def test_questions_and_files_may_come_in_any_order(self) -> None:
+        attempt = self._check(_question() + _block("timer/count.py", "a\n") + _question() + _block("tests/test_count.py"))
+        self.assertEqual((attempt.problems, len(attempt.questions), attempt.blocks[0].content), ((), 2, "a\n"))
+
+    def test_a_malformed_question_is_a_failed_check_that_names_it(self) -> None:
+        whole = _question()
+        cases = {
+            "no spec line": (whole.replace("SPEC: Count ticks.\n", ""), "question 2 has no SPEC"),
+            "blank spec line": (whole.replace("Count ticks.", "  "), "question 2 has no SPEC"),
+            "no readings": (_question(readings=()), "question 2 has no READINGS"),
+            "one reading": (_question(readings=("from zero",)), "question 2 gives only one reading"),
+            "an empty first reading": (_question(readings=("", "from zero")), "question 2 gives only one reading"),
+            "nothing taken": (_question(taken=""), "question 2 has no TAKEN"),
+            "no files": (_question(files=""), "question 2 has no FILES"),
+            "a file not declared": (_question(files="timer/other.py"),
+                                    "question 2 names 'timer/other.py', which is not among the declared files"),
+            "a part twice": (whole.replace("TAKEN:", "TAKEN: from one\nTAKEN:"), "question 2 gives TAKEN twice"),
+            "never closed": (whole.replace("=== END QUESTION ===\n", ""), "question 2 has no END QUESTION line"),
+            "cut off by a file": (whole.replace("=== END QUESTION ===\n", "") + _good(),
+                                  "question 2 has no END QUESTION line"),
+            "closed as a file": (whole.replace("END QUESTION", "END FILE"), "question 2 has no END QUESTION line"),
+        }
+        for label, (bad, expected) in cases.items():
+            with self.subTest(case=label):
+                attempt = self._check(_question() + bad)
+                self.assertEqual((attempt.ok, attempt.asked), (False, False))
+                self.assertEqual(len(attempt.problems), 1, attempt.problems)
+                self.assertIn(expected, attempt.problems[0])
+
+    def test_a_fourth_question_is_a_failed_check(self) -> None:
+        attempt = self._check(_good() + _question() * 4)
+        self.assertEqual((attempt.asked, attempt.problems),
+                         (False, ("the answer holds 4 questions; at most 3 are allowed",)))
+
+    def test_the_file_checks_still_hold_in_an_ask(self) -> None:
+        cases = {"undeclared": (_block("timer/extra.py"), "path 'timer/extra.py' is not among the declared files"),
+                 "outside": (_block("../x.py"), "path '../x.py' leaves the workspace"),
+                 "twice": (_block("timer/count.py") * 2, "path 'timer/count.py' appears 2 times"),
+                 "not closed": ("=== FILE: timer/count.py ===\nx\n", "file 'timer/count.py' has no END FILE line")}
+        for label, (files, expected) in cases.items():
+            with self.subTest(case=label):
+                attempt = self._check(files + _question())
+                self.assertFalse(attempt.asked)
+                self.assertTrue(any(expected in problem for problem in attempt.problems), attempt.problems)
+
+    def test_an_ask_cut_off_at_the_output_limit_is_a_failure(self) -> None:
+        attempt = self._check(Response(_question(), Usage(1, 1, 0), stop_reason="max_tokens"))
+        self.assertFalse(attempt.asked)
+        self.assertTrue(any("cut off" in problem for problem in attempt.problems))
+
+    def test_a_question_inside_a_file_never_ends_up_as_file_content(self) -> None:
+        for label, inside in (("a whole question", _question()), ("only its end", "=== END QUESTION ===\n"),
+                              ("only its start", "=== QUESTION ===\n")):
+            with self.subTest(case=label):
+                attempt = self._check(f"=== FILE: timer/count.py ===\nx = 1\n{inside}=== END FILE ===\n"
+                                      + _block("tests/test_count.py"))
+                self.assertIn("file 'timer/count.py' has no END FILE line", attempt.problems)
+
+    def test_a_missing_file_is_still_a_failure_without_a_question(self) -> None:
+        self.assertEqual(self._check(_block("timer/count.py")).problems,
+                         ("declared file 'tests/test_count.py' is missing",))
+
+    def test_an_ask_is_never_asked_again_and_never_lands_in_the_workspace(self) -> None:
+        for label, files in (("whole attempt", _good()), ("part of one", _block("timer/count.py")), ("none", "")):
+            with self.subTest(case=label):
+                result = self._run(files + _question(), _good())
+                self.assertEqual((len(self.provider.requests), result.attempts), (1, 1))
+                self.assertEqual((result.ok, result.asked, result.refused, result.problems, result.workspace,
+                                  result.written), (False, True, False, (), None, ()))
+                self.assertEqual(len(result.questions), 1)
+                self.assertFalse(self.workspace.exists())
+
+    def test_a_malformed_question_gets_the_one_reask(self) -> None:
+        result = self._run(_question(taken=""), _good() + _question())
+        self.assertEqual((result.asked, result.attempts), (True, 2))
+        self.assertIn("question 1 has no TAKEN", self.provider.requests[1].prompt)
+
+    def test_a_reask_keeps_the_questions_only_if_there_were_any(self) -> None:
+        # Told only to fix its files, a model could drop the question and hand in the guess as a draft.
+        for label, first, expected in (("asked", _question(taken=""), "every file and every question in full"),
+                                       ("did not", "no blocks", "every file in full")):
+            with self.subTest(case=label):
+                self._run(first, _good(), workspace=self.home / label)
+                self.assertIn(f"Answer again with {expected}", self.provider.requests[1].prompt)
+
+    def test_a_draft_and_a_failure_report_no_question(self) -> None:
+        for label, answers in (("draft", (_good(),)), ("failure", (_question(taken=""),) * 2)):
+            with self.subTest(case=label):
+                result = self._run(*answers, workspace=self.home / label)
+                self.assertEqual((result.asked, result.questions), (False, ()))
+
+    def test_the_instructions_say_how_to_ask_when_to_and_when_not_to(self) -> None:
+        self._run(_good())
+        system = self.provider.requests[0].system
+        for expected in ("=== QUESTION ===", "=== END QUESTION ===", "SPEC:", "READINGS:", "TAKEN:", "FILES:",
+                         "at most 3 questions", "different behaviour", "already says", "best attempt"):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, system)
+
+
 class OneAttemptPieces(Stage):
     """The pieces a runner wires together: one call, its check, the bound, the write."""
 
