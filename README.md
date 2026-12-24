@@ -79,6 +79,7 @@ Exit codes: `0` a summary was written · `1` the run ended without one · `2` re
 | `--out DIR` | Required. A new folder, outside any repository, for the run's output. |
 | `--config FILE` | The monthly limit, the timeout ceiling, the dated prices and each stage's bounds. Defaults to `~/.config/tailorbird/config.toml`, and a run without a config is refused. No value in it has a default; `config.example.toml` holds the ones chosen for the first live runs. |
 | `--source DIR` | A copy of the repository the plan describes. The interfaces of the files the node builds on are read from it and shown to the model, read-only. For Python that is the signatures, fields and constants; a C or C++ header is shown whole, comments included, and a project header it includes that isn't shown is named. |
+| `--send-files` | Agrees to send the node's own files that already exist in `--source` to the model whole, bodies included. Without it, such a run stops before any call and names each file and its size. |
 | `--after RUN` | The output folder of an earlier run of the same node that asked. Its questions, its attempt and your feedback go into the brief, marked as a guess. |
 | `--patterns FILE` | A boundary list, on top of any the config names. Repeatable: every list named is used together. |
 | `--allowed-handles FILE` | Cross-project handles such as `other:D-22` are refused, since they point into another project's private documents. List the few that may pass, one per line. Repeatable, and joined with the config's `allowed_handles`. |

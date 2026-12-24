@@ -48,22 +48,26 @@ class PipelineRun:
 
 def run_pipeline(plan: Plan, node_id: str, workspace: Path, provider: Provider,
                  coder: CoderSettings, synth: SynthSettings, runner: str = "plain",
-                 source: Path | None = None, after: Path | None = None) -> PipelineRun:
+                 source: Path | None = None, after: Path | None = None,
+                 send_files: bool = False) -> PipelineRun:
     """Run one node through every stage. Stops after the coder if its files were not written: it failed, or it asked.
 
     With `source`, the brief carries the interfaces of the files the node builds on (A12).
     With `after`, it carries an earlier try at the node, marked as a guess (A33).
+    `send_files` agrees to send the node's existing files whole (A35). The graph runner is never told of it,
+    so there such a node stays refused.
     """
     if runner not in RUNNERS:
         raise PipelineError(f"unknown runner {runner!r}; the runners are: {', '.join(RUNNERS)}")
-    run = _run_plain if runner == "plain" else _run_graph
-    return run(plan, node_id, Path(workspace), provider, coder, synth, source, after)
+    if runner == "plain":
+        return _run_plain(plan, node_id, Path(workspace), provider, coder, synth, source, after, send_files)
+    return _run_graph(plan, node_id, Path(workspace), provider, coder, synth, source, after)
 
 
 def _run_plain(plan: Plan, node_id: str, workspace: Path, provider: Provider,
                coder: CoderSettings, synth: SynthSettings, source: Path | None,
-               after: Path | None) -> PipelineRun:
-    brief = brief_for(plan, node_id, source, after)
+               after: Path | None, send_files: bool) -> PipelineRun:
+    brief = brief_for(plan, node_id, source, after, send_files)
     facts = compute_consequences(plan, node_id)
     coded = run_coder(brief, provider, workspace, coder)
     if not coded.ok:

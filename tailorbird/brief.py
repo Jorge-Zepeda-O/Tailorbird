@@ -39,6 +39,22 @@ class Interface:
 
 
 @dataclass(frozen=True)
+class Existing:
+    """One of the node's own files as it is now: whole, with its own line endings."""
+
+    path: str
+    text: str
+
+    @property
+    def size(self) -> int:
+        """In bytes, as on disk."""
+        return len(self.text.encode("utf-8"))
+
+    def as_line(self) -> str:
+        return f"- {self.path} ({self.size} bytes)"
+
+
+@dataclass(frozen=True)
 class Earlier:
     """An earlier try at the node that asked: never shown without its questions and the feedback given."""
 
@@ -72,6 +88,7 @@ class Brief:
     interfaces: tuple[Interface, ...] = ()  # only with a source; see tailorbird.interfaces
     not_shown: tuple[str, ...] = ()  # headers the shown ones include, but no upstream node lists
     earlier: Earlier | None = None  # only when asked for; see tailorbird.earlier
+    existing: tuple[Existing, ...] = ()  # of `files`, those already in the source: an edit
 
     @property
     def gaps(self) -> tuple[str, ...]:
@@ -79,8 +96,10 @@ class Brief:
         present = {"notes": self.notes, "verify": self.verify, "files": self.files}
         return tuple(f"no {name}" for name, value in present.items() if not value)
 
-    def as_text(self, *, with_earlier: bool = True) -> str:
+    def as_text(self, *, drafting: bool = True) -> str:
         """The brief as plain text, the same for the same plan every time.
+
+        `drafting=False` leaves out what only the drafting model needs: the old files and an earlier try.
 
         Decision handles are left out: they point into documents the reader of this
         text cannot open.
@@ -103,7 +122,12 @@ class Brief:
         if self.not_shown:
             sections.append(f"INCLUDED BUT NOT SHOWN: {', '.join(self.not_shown)}\n"
                             "(do not guess what these declare)")
-        if self.earlier and with_earlier:
+        if self.existing and drafting:
+            sections.append("THESE FILES TO WRITE EXIST ALREADY, each shown whole as it is now (change what the "
+                            "spec asks for and keep the rest):\n\n"
+                            + "\n\n".join(f"--- {f.path} ---\n" + f.text.replace("\r\n", "\n")
+                                          for f in self.existing))
+        if self.earlier and drafting:
             sections.append(self.earlier.as_text())
         return "\n\n".join(sections) + "\n"
 

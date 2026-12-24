@@ -73,6 +73,9 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--source", type=Path, metavar="DIR",
                      help="a copy of the repository the plan describes: the interfaces of the files the node "
                           "builds on are read from it and shown to the model, read-only")
+    run.add_argument("--send-files", action="store_true",
+                     help="agree to send the node's own files that already exist in --source to the model whole, "
+                          "bodies included; without it such a run is refused, and names them")
     run.add_argument("--after", type=Path, metavar="RUN",
                      help="the output folder of an earlier run of this node that asked: its questions, its attempt "
                           "and any feedback (feedback.txt beside questions.txt) go into the brief, marked as a guess")
@@ -114,10 +117,16 @@ def _run(args: argparse.Namespace) -> int:
     if not (args.live or args.dry_run or args.fake is not None):
         raise Refused("say how to run: --live for the real model, --fake ANSWERS.json for scripted answers, "
                       "or --dry-run to preview")
+    if args.send_files and args.source is None:
+        raise Refused("--send-files needs --source: that is where the node's existing files are read from")
     config = _config(args.config)
     patterns = _patterns([*config.boundary_patterns, *args.patterns],
                          [*config.allowed_handles, *args.allowed_handles])
-    plan, brief = _brief(args.plan, args.node, args.source, args.after)
+    # A dry run sends nothing, so it may show the existing files without consent.
+    plan, brief = _brief(args.plan, args.node, args.source, args.after, args.send_files or args.dry_run)
+    if brief.existing and args.runner != "plain":
+        raise Refused(f"node {brief.id} changes existing files, which go to the model whole; "
+                      f"that is allowed with the plain runner only")
     out = Path(args.out)
     if os.path.lexists(out):  # a dangling link exists too: writing through it would fail after a paid call
         raise Refused(f"{out} already exists; a run only writes into a new folder")
@@ -136,11 +145,12 @@ def _run(args: argparse.Namespace) -> int:
     if hits:
         raise Refused("the plan's text crosses the boundary; nothing was sent:\n" + describe(hits))
     if args.dry_run:
-        _dry_run(brief, first, config, args.runner)
+        _dry_run(brief, first, config, args.runner, args.send_files)
         return 0
     if args.live:
-        return _live_run(plan, brief, out, config, args.runner, args.source, args.after, patterns)
-    return _fake_run(plan, brief, out, config, args.runner, _read_answers(args.fake), args.source, args.after, patterns)
+        return _live_run(plan, brief, out, config, args.runner, args.source, args.after, args.send_files, patterns)
+    return _fake_run(plan, brief, out, config, args.runner, _read_answers(args.fake), args.source, args.after,
+                     args.send_files, patterns)
 
 
 def _patterns(paths: list[Path], allowed: list[Path]) -> Patterns:
@@ -171,10 +181,11 @@ def _config(given: Path | None) -> Config:
         raise Refused(str(problem)) from None  # the loader names the file in every refusal
 
 
-def _brief(path: Path, node_id: str, source: Path | None, after: Path | None) -> tuple[Plan, Brief]:
+def _brief(path: Path, node_id: str, source: Path | None, after: Path | None,
+           send_files: bool) -> tuple[Plan, Brief]:
     try:
         plan = load_plan(path)
-        return plan, brief_for(plan, node_id, source, after)
+        return plan, brief_for(plan, node_id, source, after, send_files)
     except (PlanError, BriefError) as problem:
         raise Refused(str(problem)) from None
     except OSError as problem:
@@ -192,17 +203,18 @@ def _read_answers(path: Path) -> list[str | Response]:
 
 
 def _fake_run(plan: Plan, brief: Brief, out: Path, config: Config, runner: str,
-              answers: list[str | Response], source: Path | None, after: Path | None, patterns: Patterns) -> int:
+              answers: list[str | Response], source: Path | None, after: Path | None, send_files: bool,
+              patterns: Patterns) -> int:
     with tempfile.TemporaryDirectory(prefix="tailorbird-fake-ledger-") as scratch:
         ledger = Path(scratch) / "ledger.jsonl"
         create_ledger(ledger)
         provider = GuardedProvider(CappedProvider(FakeProvider(answers), ledger, config.cap), patterns)
         return _execute(plan, brief, out, config, runner, provider, "scripted answers", ledger,
-                        own_ledger=True, source=source, after=after, patterns=patterns)
+                        own_ledger=True, source=source, after=after, send_files=send_files, patterns=patterns)
 
 
 def _live_run(plan: Plan, brief: Brief, out: Path, config: Config, runner: str, source: Path | None,
-              after: Path | None, patterns: Patterns) -> int:
+              after: Path | None, send_files: bool, patterns: Patterns) -> int:
     from tailorbird import anthropic_provider as live  # the SDK is loaded only for a live run
 
     for name, stage in (("coder", config.coder), ("summary", config.synth)):
@@ -219,16 +231,16 @@ def _live_run(plan: Plan, brief: Brief, out: Path, config: Config, runner: str, 
     except ProviderError as problem:
         raise Refused(str(problem)) from None
     return _execute(plan, brief, out, config, runner, provider, "live", ledger, own_ledger=False, source=source,
-                    after=after, patterns=patterns)
+                    after=after, send_files=send_files, patterns=patterns)
 
 
 def _execute(plan: Plan, brief: Brief, out: Path, config: Config, runner: str, provider: GuardedProvider,
              mode: str, ledger: Path, *, own_ledger: bool, source: Path | None, after: Path | None,
-             patterns: Patterns) -> int:
+             send_files: bool, patterns: Patterns) -> int:
     """Runs the pipeline. A run's own ledger is copied beside its output; the real one is only named."""
     try:
         run = run_pipeline(plan, brief.id, out / "workspace", provider, config.coder, config.synth, runner,
-                           source=source, after=after)
+                           source=source, after=after, send_files=send_files)
     except (*_STAGE_ERRORS, OSError) as problem:  # A26: a file error after a call is a failure, not a traceback
         if not provider.passed:
             raise Refused(str(problem)) from None
@@ -248,7 +260,8 @@ def _execute(plan: Plan, brief: Brief, out: Path, config: Config, runner: str, p
     summary = run.summary.as_text()
     crossed = scan_workspace(patterns, out / "workspace") + patterns.scan(summary, "the summary")
     hidden = hidden_in_workspace(out / "workspace") + hidden_characters(summary, "the summary")
-    _write(out / "gate.txt", run.gate.as_text() + _boundary_section(crossed, patterns) + _hidden_section(hidden))
+    _write(out / "gate.txt", run.gate.as_text() + _sent_section(run.brief) + _boundary_section(crossed, patterns)
+           + _hidden_section(hidden))
     _write(out / "summary.txt", summary)
     if own_ledger:
         _keep(ledger, out)
@@ -277,7 +290,8 @@ def _asked(plan: Plan, run: PipelineRun, out: Path, patterns: Patterns, calls: i
     checked = "the attempt and the questions"
     path = out / "questions.txt"
     out.mkdir(parents=True, exist_ok=True)  # an ask without files has written nothing yet
-    _write(path, text + _boundary_section(crossed, patterns, checked) + _hidden_section(hidden, checked))
+    _write(path, text + _sent_section(run.brief) + _boundary_section(crossed, patterns, checked)
+           + _hidden_section(hidden, checked))
     count, plural = len(run.coded.questions), "s" * (len(run.coded.questions) != 1)
     if crossed or hidden:
         print(f"tailorbird: {run.brief.id} asked {count} question{plural}, but the output "
@@ -303,6 +317,13 @@ def _drafts_crossed(patterns: Patterns, workspace: Path, refused: BoundaryRefuse
         return refused
     return BoundaryRefused("the drafted files cross the boundary, so they were not sent back for a summary:\n"
                            + describe(hits))
+
+
+def _sent_section(brief: Brief) -> str:
+    """A35: the record of what `--send-files` agreed to."""
+    if not brief.existing:
+        return ""
+    return "\nSENT WHOLE to the model, bodies included:\n" + "\n".join(f.as_line() for f in brief.existing) + "\n"
 
 
 def _boundary_section(hits: tuple[Hit, ...], patterns: Patterns,
@@ -375,14 +396,17 @@ def _first_request(brief: Brief, config: Config) -> Request:
     return recorder.request
 
 
-def _dry_run(brief: Brief, first: Request, config: Config, runner: str) -> None:
+def _dry_run(brief: Brief, first: Request, config: Config, runner: str, send_files: bool) -> None:
     coder_price = config.cap.prices[config.coder.model]
     synth_price = config.cap.prices[config.synth.model]
     whole = (MAX_ATTEMPTS * _bound(coder_price, config.coder.max_tokens, config.coder.thinking_budget)
              + _bound(synth_price, config.synth.max_tokens, config.synth.thinking_budget))
     too_big = input_token_bound(first) > coder_price.max_input_tokens
+    whole_files = "" if not brief.existing else (
+        "WOULD GO OUT WHOLE, bodies included:\n" + "\n".join(f.as_line() for f in brief.existing)
+        + ("\n\n" if send_files else "\nA run sends them only with --send-files.\n\n"))
     print(f"tailorbird: DRY RUN for {brief.id} {brief.title} (runner: {runner}): "
-          f"no model is asked and nothing is written.\n\n"
+          f"no model is asked and nothing is written.\n\n{whole_files}"
           f"CALL 1 of at most {MAX_ATTEMPTS + 1}: the coder, model {first.model}\n"
           f"--- system ---\n{CODER_SYSTEM}\n--- prompt ---\n{first.prompt}\n--- end ---\n"
           f"Later calls (a re-ask, the summary) are built from the answers, so they cannot be shown before a run.\n\n"

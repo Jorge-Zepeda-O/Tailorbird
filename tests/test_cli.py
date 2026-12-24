@@ -717,6 +717,19 @@ class LiveRun(Cli):
         self.assertIn("made_up_tick", sent)
         self.assertIn("EARLIER TRY", sent)
 
+    # -- A35: an edit reaches the real provider whole with the flag, and nothing is sent without it -- #
+    def test_send_files_live(self) -> None:
+        source = self.home / "source"
+        (source / "timer").mkdir(parents=True)
+        (source / "timer" / "clock.py").write_text("def tick(): ...\n", encoding="utf-8")
+        (source / "timer" / "count.py").write_text("made_up_body = 1\n", encoding="utf-8")
+        self.replies = [(200, GOOD), (200, PROSE)]
+        code, _, stderr = self._main("--live", "--source", str(source))
+        self.assertEqual((code, self.sent, self._events()), (2, [], []), stderr)
+        code, _, stderr = self._main("--live", "--source", str(source), "--send-files")
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("made_up_body", self.sent[0].content.decode("utf-8"))
+
     # -- A31: a live ask is one call on the real ledger, which is named and never copied -- #
     def test_a_live_ask(self) -> None:
         code, stdout, stderr = self._live(GOOD + ASK, PROSE)
@@ -872,6 +885,110 @@ class Source(Cli):
                 self.assertEqual(code, 2, stderr)
                 self.assertIn(named, stderr)
                 self.assertEqual(self.asked, [])
+
+
+class SendFiles(Cli):
+    """A35: a declared file that exists in --source makes the run an edit, and it goes out only when told so."""
+
+    OLD = "def count():\n    return old_body\n"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.source = self.home / "source"
+        (self.source / "timer").mkdir(parents=True)
+        (self.source / "timer" / "clock.py").write_text("def tick(): ...\n", encoding="utf-8")
+        (self.source / "timer" / "count.py").write_text(self.OLD, encoding="utf-8")
+        self.args = ("--source", str(self.source))
+
+    def _refused(self, result, *named) -> None:
+        code, _, stderr = result
+        self.assertEqual(code, 2, stderr)
+        for text in named:
+            self.assertIn(text, stderr)
+        self.assertEqual(self.asked, [])
+        self.assertFalse(self.out.exists())
+
+    # -- without the flag: refused before any call, naming what would go out -- #
+    def test_refused_without_the_flag(self) -> None:
+        self._refused(self._fake((GOOD, PROSE), *self.args),
+                      f"timer/count.py ({len(self.OLD)} bytes)", "--send-files")
+
+    # -- with it: whole in the prompt, and on record in gate.txt -- #
+    def test_sent_and_recorded(self) -> None:
+        code, _, stderr = self._fake((GOOD, PROSE), *self.args, "--send-files")
+        self.assertEqual(code, 0, stderr)
+        self.assertIn(self.OLD, self.asked[0].prompt)
+        gate = (self.out / "gate.txt").read_text(encoding="utf-8")
+        self.assertIn(f"SENT WHOLE to the model, bodies included:\n- timer/count.py ({len(self.OLD)} bytes)", gate)
+
+    def test_an_ask_records_it_too(self) -> None:
+        code, _, stderr = self._fake((GOOD + ASK,), *self.args, "--send-files")
+        self.assertEqual(code, 4, stderr)
+        self.assertIn("SENT WHOLE", (self.out / "questions.txt").read_text(encoding="utf-8"))
+
+    def test_a_run_that_sent_none_says_nothing(self) -> None:
+        (self.source / "timer" / "count.py").unlink()
+        code, _, stderr = self._fake((GOOD, PROSE), *self.args, "--send-files")
+        self.assertEqual(code, 0, stderr)
+        self.assertNotIn("SENT WHOLE", (self.out / "gate.txt").read_text(encoding="utf-8"))
+
+    # -- the summary call is about the new files: the old ones do not go out a second time -- #
+    def test_the_summary_does_not_get_the_old_file(self) -> None:
+        self._fake((GOOD, PROSE), *self.args, "--send-files")
+        self.assertNotIn("old_body", self.asked[1].prompt)
+
+    # -- a dry run stays on the machine, so it needs no consent; it lists what a run would send -- #
+    def test_dry_run_lists(self) -> None:
+        for extra, asks in (((), True), (("--send-files",), False)):
+            with self.subTest(extra=extra):
+                code, stdout, stderr = self._main("--dry-run", *self.args, *extra)
+                self.assertEqual(code, 0, stderr)
+                self.assertIn(self.OLD, stdout)
+                self.assertIn(f"WOULD GO OUT WHOLE, bodies included:\n- timer/count.py ({len(self.OLD)} bytes)", stdout)
+                self.assertEqual("sends them only with --send-files" in stdout, asks)
+                self.assertEqual(self.asked, [])
+
+    def test_dry_run_of_a_new_file_lists_nothing(self) -> None:
+        self.assertNotIn("WOULD GO OUT WHOLE", self._main("--dry-run")[1])
+
+    # -- not through the graph runner, with or without consent, previewed or run -- #
+    def test_the_graph_runner_is_refused(self) -> None:
+        graph = ("--runner", "langgraph")
+        self._refused(self._fake((GOOD, PROSE), *self.args, *graph), "plain runner")
+        self._refused(self._fake((GOOD, PROSE), *self.args, *graph, "--send-files"), "plain runner")
+        self._refused(self._main("--dry-run", *self.args, *graph), "plain runner")
+
+    def test_the_graph_runner_refuses_without_the_command_line(self) -> None:
+        from tailorbird.brief import BriefError
+        from tailorbird.config import load_config
+        from tailorbird.pipeline import run_pipeline
+
+        config = load_config(self.config)
+        with self.assertRaises(BriefError):
+            run_pipeline(load_plan(self.plan), "A1", self.out / "workspace", FakeProvider([GOOD, PROSE]),
+                         config.coder, config.synth, "langgraph", source=self.source, send_files=True)
+        self.assertEqual(self.asked, [])
+
+    # -- a caller that is not the command line has to say yes as well -- #
+    def test_the_pipeline_refuses_by_itself(self) -> None:
+        from tailorbird.brief import BriefError
+        from tailorbird.config import load_config
+        from tailorbird.pipeline import run_pipeline
+
+        config = load_config(self.config)
+        with self.assertRaises(BriefError):
+            run_pipeline(load_plan(self.plan), "A1", self.out / "workspace", FakeProvider([GOOD, PROSE]),
+                         config.coder, config.synth, source=self.source)
+        self.assertEqual(self.asked, [])
+
+    # -- the flag alone names nothing to send -- #
+    def test_the_flag_needs_a_source(self) -> None:
+        self._refused(self._fake((GOOD, PROSE), "--send-files"), "--source")
+
+    # -- consent is not a pass through the boundary: a listed word in the file stops the run -- #
+    def test_the_boundary_covers_the_file(self) -> None:
+        (self.source / "timer" / "count.py").write_text(f"# {WORD}\n", encoding="utf-8")
+        self._refused(self._fake((GOOD, PROSE), *self.args, "--send-files"), "boundary")
 
 
 class DryRun(Cli):

@@ -405,5 +405,113 @@ class Headers(unittest.TestCase):
         self.assertNotIn("Unopened", self._attached({"clock.hpp": HEADER}).as_text())
 
 
+class Existing(unittest.TestCase):
+    """A35: a declared file that is already in the source is shown whole, and only with consent."""
+
+    def setUp(self) -> None:
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        self.root = Path(holder.name)
+        self.source = self.root / "source"
+        self.plan = parse_plan({"plan": {"schema": 3, "title": "Lap timer"}, "node": [
+            {"id": "A0", "title": "Clock", "files": ["lap/clock.py", "lap/counter.py"]},
+            {"id": "A1", "title": "Counter", "deps": ["A0"], "files": ["lap/counter.py", "lap/new.py"]}]})
+        self._write("lap/clock.py", "def now() -> int:\n    return 0\n")
+        self._write("lap/counter.py", "def count() -> int:\n    return body_of_count\n")
+
+    def _write(self, rel: str, text: str) -> None:
+        path = self.source / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(text.encode("utf-8"))
+
+    def _brief(self, **kwargs):
+        from tailorbird.interfaces import brief_for
+
+        return brief_for(self.plan, "A1", self.source, **kwargs)
+
+    # -- the default is no: every caller that does not say otherwise is refused -- #
+    def test_refused_without_consent(self) -> None:
+        self._write("lap/new.py", "\u00e9\n")
+        with self.assertRaises(_error()) as caught:
+            self._brief()
+        for named in ("lap/counter.py (45 bytes)", "lap/new.py (3 bytes)", "--send-files"):
+            self.assertIn(named, str(caught.exception))
+        self.assertNotIn("clock.py", str(caught.exception))
+
+    def test_nothing_exists_nothing_to_agree_to(self) -> None:
+        (self.source / "lap" / "counter.py").unlink()
+        self.plan = parse_plan({"plan": {"schema": 3, "title": "t"}, "node": [
+            {"id": "A0", "title": "Clock", "files": ["lap/clock.py"]},
+            {"id": "A1", "title": "Counter", "deps": ["A0"], "files": ["lap/counter.py"]}]})
+        brief = self._brief()
+        self.assertEqual(brief.existing, ())
+        self.assertNotIn("EXIST ALREADY", brief.as_text())
+
+    # -- whole, body included; only the declared ones that exist -- #
+    def test_shown_whole(self) -> None:
+        brief = self._brief(send_files=True)
+        self.assertEqual([f.path for f in brief.existing], ["lap/counter.py"])
+        self.assertIn("--- lap/counter.py ---\ndef count() -> int:\n    return body_of_count\n", brief.as_text())
+        self.assertIn("EXIST ALREADY", brief.as_text())
+
+    # -- a file the node changes is not also shown as one it must not rewrite -- #
+    def test_an_edited_file_is_no_read_only_interface(self) -> None:
+        brief = self._brief(send_files=True)
+        self.assertEqual([i.path for i in brief.interfaces], ["lap/clock.py"])
+        text = brief.as_text()
+        self.assertEqual(text.count("--- lap/counter.py ---"), 1)
+        # "Do not rewrite these files" speaks of the files above it, so the ones to change come after it.
+        self.assertLess(text.index("do not rewrite these files"), text.index("--- lap/counter.py ---"))
+
+    # -- the text is the file's own, endings included; the prompt needs no carriage returns -- #
+    def test_line_endings(self) -> None:
+        self._write("lap/counter.py", "a\r\nb")
+        brief = self._brief(send_files=True)
+        self.assertEqual(brief.existing[0].text, "a\r\nb")
+        self.assertEqual(brief.existing[0].size, 4)
+        self.assertIn("--- lap/counter.py ---\na\nb", brief.as_text())
+        self.assertNotIn("\r", brief.as_text())
+
+    # -- one bound for everything read from the source; refused, never trimmed -- #
+    def test_size_bound(self) -> None:
+        from tailorbird.brief import build_brief
+
+        plain = build_brief(self.plan, "A1")
+        shown = _attach(plain, self.source)
+        total = len(shown.existing[0].text) + len(shown.interfaces[0].text)
+        self.assertEqual(_attach(plain, self.source, limit_chars=total), shown)
+        with self.assertRaises(_error()) as caught:
+            _attach(plain, self.source, limit_chars=total - 1)
+        self.assertIn("refused, not trimmed", str(caught.exception))
+
+    # -- a gap in what is shown is named for an edited C++ file, source or header -- #
+    def test_includes_of_an_edited_file(self) -> None:
+        self.plan = parse_plan({"plan": {"schema": 3, "title": "t"}, "node": [
+            {"id": "A1", "title": "Counter", "files": ["a.cpp", "a.hpp"]}]})
+        self._write("a.cpp", '#include "a.hpp"\n#include "b.hpp"\n')
+        self._write("a.hpp", '#include "c.hpp"\n')
+        self.assertEqual(self._brief(send_files=True).not_shown, ("b.hpp", "c.hpp"))
+
+    # -- what cannot be read as the text of one file inside the source is refused -- #
+    def test_refusals(self) -> None:
+        (self.root / "outside.py").write_text("secret\n", encoding="utf-8")
+        self._write("lap/latin.py", "")
+        (self.source / "lap" / "latin.py").write_bytes(b"caf\xe9\n")
+        (self.source / "lap" / "folder.py").mkdir()
+        os.symlink(self.root / "outside.py", self.source / "lap" / "link.py")
+        os.symlink(self.root / "absent.py", self.source / "lap" / "dangling.py")
+        for rel, named in (("lap/latin.py", "cannot be read"), ("lap/folder.py", "not a file"),
+                           ("lap/link.py", "outside the source"), ("lap/dangling.py", "outside the source"),
+                           ("../outside.py", "outside the source"),
+                           (str(self.root / "outside.py"), "outside the source")):
+            with self.subTest(rel):
+                self.plan = parse_plan({"plan": {"schema": 3, "title": "t"}, "node": [
+                    {"id": "A1", "title": "Counter", "files": [rel]}]})
+                with self.assertRaises(_error()) as caught:
+                    self._brief(send_files=True)
+                self.assertIn(rel, str(caught.exception))
+                self.assertIn(named, str(caught.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -11,6 +11,10 @@ A project header it includes that no upstream node lists is named as not shown (
 The files shown are those of the nodes the node builds on, read from a source folder (a
 throwaway copy of the real repository). They are read-only context: the coder still writes
 only the node's own files.
+
+One of the node's own files that is already in the source is another matter: changing it takes
+its bodies too, so it is shown whole. That is more than an interface leaving the machine, so
+`brief_for` refuses it until the caller says otherwise (A35).
 """
 
 from __future__ import annotations
@@ -24,7 +28,7 @@ from pathlib import Path
 
 from weaver import Plan
 
-from tailorbird.brief import Brief, BriefError, Interface, build_brief
+from tailorbird.brief import Brief, BriefError, Existing, Interface, build_brief
 from tailorbird.earlier import read_earlier
 
 # About 10k tokens: well inside the price's input bound, and a refusal rather than a trim above it.
@@ -63,35 +67,71 @@ def extract(source: str, path: str) -> str:
     return "\n\n".join("\n".join(block) for block in blocks)
 
 
-def brief_for(plan: Plan, node_id: str, source: Path | None = None, after: Path | None = None) -> Brief:
-    """The one way every runner and the command line builds a node's brief."""
+def brief_for(plan: Plan, node_id: str, source: Path | None = None, after: Path | None = None,
+              send_files: bool = False) -> Brief:
+    """The one way every runner and the command line builds a node's brief.
+
+    A node whose files already exist in `source` is refused without `send_files`: its brief holds them whole.
+    """
     brief = build_brief(plan, node_id)
     if source is not None:
         brief = attach_interfaces(brief, source)
+    if brief.existing and not send_files:
+        raise InterfaceError(
+            f"node {node_id} changes files that are already in the source, so they would go to the model whole, "
+            f"bodies included:\n" + "\n".join(f.as_line() for f in brief.existing)
+            + "\nTo agree, add --send-files (plain runner only); --dry-run shows exactly what would go out. "
+              "To have a file drafted from nothing instead, leave it out of the source copy")
     return replace(brief, earlier=read_earlier(after, brief)) if after is not None else brief
 
 
 def attach_interfaces(brief: Brief, source: Path, *, limit_chars: int = LIMIT_CHARS) -> Brief:
-    """The brief with the interfaces of every upstream file, read from `source`."""
+    """The brief with the interfaces of every upstream file and the node's own existing files, read from `source`."""
     source = Path(source)
     if not source.is_dir():
         raise InterfaceError(f"source {source} is not a folder")
     root = source.resolve()
+    existing = _existing(brief, root, source)
+    own = {file.path for file in existing}  # shown whole already, and not read-only
     shown: dict[str, Interface] = {}
     for upstream in brief.upstream:
         for rel in upstream.files:
-            if rel not in shown:
+            if rel not in shown and rel not in own:
                 shown[rel] = Interface(rel, _read(root, source, rel, upstream.id))
-    total = sum(len(i.text) for i in shown.values())
+    total = sum(len(i.text) for i in (*existing, *shown.values()))
     if total > limit_chars:
-        raise InterfaceError(f"the interfaces come to {total} characters, over the bound of {limit_chars}; "
-                             f"they are refused, not trimmed")
-    headers = [i for i in shown.values() if i.path.endswith(_HEADERS)]
-    return replace(brief, interfaces=tuple(shown.values()), not_shown=_not_shown(headers))
+        raise InterfaceError(f"what would be shown from the source comes to {total} characters, over the bound of "
+                             f"{limit_chars}; it is refused, not trimmed")
+    whole = [*(Interface(f.path, f.text) for f in existing if f.path.endswith((*_HEADERS, *_C_SOURCES))),
+             *(i for i in shown.values() if i.path.endswith(_HEADERS))]
+    return replace(brief, interfaces=tuple(shown.values()), not_shown=_not_shown(whole), existing=existing)
+
+
+def _existing(brief: Brief, root: Path, source: Path) -> tuple[Existing, ...]:
+    """The node's own files that are in the source already, byte for byte. One that is not there is a new file."""
+    found = []
+    for rel in brief.files:
+        candidate = _inside(root, source, rel, f"file {rel} (node {brief.id})")
+        if candidate.is_file():
+            try:
+                found.append(Existing(rel, candidate.read_bytes().decode("utf-8")))
+            except (OSError, UnicodeDecodeError) as problem:
+                raise InterfaceError(f"file {rel} (node {brief.id}) cannot be read: {problem}") from None
+        elif candidate.exists():
+            raise InterfaceError(f"file {rel} (node {brief.id}) is in the source {source}, but it is not a file")
+    return tuple(found)
+
+
+def _inside(root: Path, source: Path, rel: str, name: str) -> Path:
+    """The path of `rel` in the source. One that leads out of it, by itself or over a link, is refused."""
+    candidate = root / rel
+    if Path(rel).is_absolute() or not candidate.resolve().is_relative_to(root):
+        raise InterfaceError(f"{name} leads outside the source {source}")
+    return candidate
 
 
 def _not_shown(headers: Iterable[Interface]) -> tuple[str, ...]:
-    """The quoted includes no shown header answers, in order of first appearance, each once.
+    """The quoted includes no file shown whole answers, in order of first appearance, each once.
 
     The include path is the build's business, so a header counts as shown when its path ends in
     the included name, or sits where the name points from the including file.
@@ -107,9 +147,7 @@ def _not_shown(headers: Iterable[Interface]) -> tuple[str, ...]:
 
 
 def _read(root: Path, source: Path, rel: str, node_id: str) -> str:
-    candidate = root / rel
-    if Path(rel).is_absolute() or not candidate.resolve().is_relative_to(root):
-        raise InterfaceError(f"upstream file {rel} (node {node_id}) leads outside the source {source}")
+    candidate = _inside(root, source, rel, f"upstream file {rel} (node {node_id})")
     if not candidate.is_file():
         raise InterfaceError(f"upstream file {rel} (node {node_id}) is not in the source {source}")
     if candidate.suffix in _C_SOURCES:
