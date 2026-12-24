@@ -297,5 +297,113 @@ class Attached(unittest.TestCase):
         self.assertTrue(issubclass(_error(), BriefError))
 
 
+HEADER = """// The clock the counter reads. Made up.
+#pragma once
+
+#include <cstdint>
+#include "lap/units.hpp"
+
+namespace lap {
+
+class Clock {
+public:
+    /// Ticks since the start; never goes back.
+    std::uint32_t now() const { return ticks_; }
+
+private:
+    std::uint32_t ticks_ = 0;
+};
+
+}  // namespace lap
+"""
+
+
+class Headers(unittest.TestCase):
+    """A27, A28: a C or C++ header is its own interface, and a gap in it names itself."""
+
+    def setUp(self) -> None:
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        self.source = Path(holder.name) / "source"
+
+    def _attached(self, files: dict[str, str], **bounds):
+        from tailorbird.brief import build_brief
+
+        for rel, text in files.items():
+            path = self.source / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        plan = parse_plan({"plan": {"schema": 3, "title": "Lap timer"}, "node": [
+            {"id": "A0", "title": "Clock", "files": list(files)},
+            {"id": "A1", "title": "Counter", "deps": ["A0"], "files": ["src/counter.cpp"]}]})
+        return _attach(build_brief(plan, "A1"), self.source, **bounds)
+
+    # -- a header is shown whole: comments, private members and inline bodies included -- #
+    def test_header_shown_whole(self) -> None:
+        for suffix in (".h", ".hpp", ".hh", ".hxx"):
+            with self.subTest(suffix):
+                brief = self._attached({f"include/lap/clock{suffix}": HEADER})
+                self.assertEqual(brief.interfaces[0].text, HEADER)
+                self.assertIn(HEADER, brief.as_text())
+
+    # -- a source file is named, and points at its header; its body never travels -- #
+    def test_source_points_at_its_header(self) -> None:
+        for suffix in (".c", ".cc", ".cpp", ".cxx"):
+            with self.subTest(suffix):
+                text = self._attached({f"src/clock{suffix}": "int secret_body() { return 7; }\n"}).as_text()
+                self.assertIn("its interface is its header", text)
+                self.assertNotIn("secret_body", text)
+
+    # -- whole, or refused: a header is never trimmed to fit -- #
+    def test_size_bound(self) -> None:
+        files = {"clock.hpp": HEADER}
+        self.assertEqual(self._attached(files, limit_chars=len(HEADER)).interfaces[0].text, HEADER)
+        with self.assertRaises(_error()):
+            self._attached(files, limit_chars=len(HEADER) - 1)
+
+    def test_unreadable_header_refused(self) -> None:
+        self._attached({"clock.hpp": HEADER})
+        (self.source / "clock.hpp").write_bytes(b"// caf\xe9\n")
+        with self.assertRaises(_error()) as caught:
+            from tailorbird.brief import build_brief
+
+            plan = parse_plan({"plan": {"schema": 3, "title": "t"}, "node": [
+                {"id": "A0", "title": "a", "files": ["clock.hpp"]},
+                {"id": "A1", "title": "b", "deps": ["A0"], "files": ["x.cpp"]}]})
+            _attach(build_brief(plan, "A1"), self.source)
+        self.assertIn("clock.hpp", str(caught.exception))
+
+    # -- which quoted includes count as a gap -- #
+    def test_included_but_not_shown(self) -> None:
+        rows = (
+            ("not shown", {"include/lap/clock.hpp": '#include "lap/units.hpp"\n'}, ("lap/units.hpp",)),
+            ("spaced out", {"clock.hpp": '  #  include  "units.hpp"\n'}, ("units.hpp",)),
+            ("shown, by include path", {"include/lap/clock.hpp": '#include "lap/units.hpp"\n',
+                                        "include/lap/units.hpp": "\n"}, ()),
+            ("shown, beside it", {"lap/clock.hpp": '#include "units.hpp"\n', "lap/units.hpp": "\n"}, ()),
+            ("shown, by a relative path", {"a/clock.hpp": '#include "../b/units.hpp"\n', "b/units.hpp": "\n"}, ()),
+            ("only the end of a name matches", {"clock.hpp": '#include "units.hpp"\n',
+                                                "time_units.hpp": "\n"}, ("units.hpp",)),
+            ("a listed source is not shown", {"clock.hpp": '#include "table.c"\n', "table.c": "\n"}, ("table.c",)),
+            ("a system header", {"clock.hpp": "#include <vector>\n"}, ()),
+            ("commented out", {"clock.hpp": '// #include "old.hpp"\n'}, ()),
+            ("named once", {"a.hpp": '#include "u.hpp"\n', "b.hpp": '#include "u.hpp"\n'}, ("u.hpp",)),
+        )
+        for name, files, expected in rows:
+            with self.subTest(name):
+                self.assertEqual(self._attached(files).not_shown, expected)
+
+    # -- the gap reaches the reader, and only when there is one -- #
+    def test_gap_named_in_the_text(self) -> None:
+        self.assertIn("INCLUDED BUT NOT SHOWN: lap/units.hpp", self._attached({"clock.hpp": HEADER}).as_text())
+        self.assertNotIn("NOT SHOWN:", self._attached({"clock.hpp": "#include <vector>\n"}).as_text())
+
+    # -- the missing header is named without being opened, even when it is there -- #
+    def test_missing_header_not_opened(self) -> None:
+        (self.source / "lap").mkdir(parents=True)
+        (self.source / "lap" / "units.hpp").write_text("struct Unopened {};\n", encoding="utf-8")
+        self.assertNotIn("Unopened", self._attached({"clock.hpp": HEADER}).as_text())
+
+
 if __name__ == "__main__":
     unittest.main()

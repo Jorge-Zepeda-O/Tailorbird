@@ -5,6 +5,9 @@ shape: classes, fields, signatures and the first line of each docstring, and not
 bodies. The source is parsed with `ast`, never imported, so nothing in it runs. Because the
 text is computed from the code, it cannot drift from it.
 
+A C or C++ header is already an interface, so it is shown whole and nothing parses it (A27).
+A project header it includes that no upstream node lists is named as not shown (A28).
+
 The files shown are those of the nodes the node builds on, read from a source folder (a
 throwaway copy of the real repository). They are read-only context: the coder still writes
 only the node's own files.
@@ -13,6 +16,9 @@ only the node's own files.
 from __future__ import annotations
 
 import ast
+import posixpath
+import re
+from collections.abc import Iterable
 from dataclasses import replace
 from pathlib import Path
 
@@ -26,6 +32,10 @@ LIMIT_CHARS = 40_000
 # because a bare `...` is also a legal Python value.
 _SHORT_VALUE = 1024
 _NOT_PYTHON = "(not Python: not shown)"
+_HEADERS = (".h", ".hpp", ".hh", ".hxx")
+_C_SOURCES = (".c", ".cc", ".cpp", ".cxx")
+_C_SOURCE = "(C or C++ source: not shown, its interface is its header)"
+_QUOTED_INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"([^"\n]+)"', re.MULTILINE)
 
 
 class InterfaceError(BriefError):
@@ -73,7 +83,24 @@ def attach_interfaces(brief: Brief, source: Path, *, limit_chars: int = LIMIT_CH
     if total > limit_chars:
         raise InterfaceError(f"the interfaces come to {total} characters, over the bound of {limit_chars}; "
                              f"they are refused, not trimmed")
-    return replace(brief, interfaces=tuple(shown.values()))
+    headers = [i for i in shown.values() if i.path.endswith(_HEADERS)]
+    return replace(brief, interfaces=tuple(shown.values()), not_shown=_not_shown(headers))
+
+
+def _not_shown(headers: Iterable[Interface]) -> tuple[str, ...]:
+    """The quoted includes no shown header answers, in order of first appearance, each once.
+
+    The include path is the build's business, so a header counts as shown when its path ends in
+    the included name, or sits where the name points from the including file.
+    """
+    shown = {header.path for header in headers}
+    missing: dict[str, None] = {}
+    for header in headers:
+        for name in _QUOTED_INCLUDE.findall(header.text):
+            beside = posixpath.normpath(posixpath.join(posixpath.dirname(header.path), name))
+            if beside not in shown and not any(f"/{path}".endswith(f"/{name}") for path in shown):
+                missing[name] = None
+    return tuple(missing)
 
 
 def _read(root: Path, source: Path, rel: str, node_id: str) -> str:
@@ -82,13 +109,15 @@ def _read(root: Path, source: Path, rel: str, node_id: str) -> str:
         raise InterfaceError(f"upstream file {rel} (node {node_id}) leads outside the source {source}")
     if not candidate.is_file():
         raise InterfaceError(f"upstream file {rel} (node {node_id}) is not in the source {source}")
-    if candidate.suffix != ".py":
+    if candidate.suffix in _C_SOURCES:
+        return _C_SOURCE
+    if candidate.suffix != ".py" and candidate.suffix not in _HEADERS:
         return _NOT_PYTHON
     try:
         text = candidate.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as problem:
         raise InterfaceError(f"upstream file {rel} cannot be read: {problem}") from None
-    return extract(text, rel)
+    return text if candidate.suffix in _HEADERS else extract(text, rel)
 
 
 def _public(name: str) -> bool:

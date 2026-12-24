@@ -32,7 +32,7 @@ class Upstream:
 
 @dataclass(frozen=True)
 class Interface:
-    """The extracted interface of one file the node builds on. Shown to the model, never written."""
+    """The interface of one file the node builds on. Shown to the model, never written."""
 
     path: str
     text: str
@@ -51,6 +51,7 @@ class Brief:
     decisions: tuple[str, ...]
     upstream: tuple[Upstream, ...]
     interfaces: tuple[Interface, ...] = ()  # only with a source; see tailorbird.interfaces
+    not_shown: tuple[str, ...] = ()  # headers the shown ones include, but no upstream node lists
 
     @property
     def gaps(self) -> tuple[str, ...]:
@@ -76,9 +77,12 @@ class Brief:
             "BUILDS ON:\n" + ("\n".join(u.as_line() for u in self.upstream) or "(nothing)"),
         ]
         if self.interfaces:
-            sections.append("INTERFACES of the files above, extracted from the source (read-only: "
+            sections.append("INTERFACES of the files above, taken from the source (read-only: "
                             "use them, do not rewrite these files):\n\n"
                             + "\n\n".join(f"--- {i.path} ---\n{i.text}" for i in self.interfaces))
+        if self.not_shown:
+            sections.append(f"INCLUDED BUT NOT SHOWN: {', '.join(self.not_shown)}\n"
+                            "(do not guess what these declare)")
         return "\n\n".join(sections) + "\n"
 
 
