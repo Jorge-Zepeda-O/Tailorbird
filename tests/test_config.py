@@ -215,7 +215,7 @@ class Example(unittest.TestCase):
 
         config = load_config(self.path)
         self.assertEqual(config.cap.max_timeout_s, 120)
-        for stage, expected in ((config.coder, (8000, 0, 120)), (config.synth, (2000, 0, 60))):
+        for stage, expected in ((config.coder, (16000, 0, 120)), (config.synth, (2000, 0, 60))):
             self.assertEqual(stage.model, "claude-haiku-5-5")
             self.assertEqual((stage.max_tokens, stage.thinking_budget, stage.timeout_s), expected)
 

@@ -19,7 +19,7 @@ max_timeout_s = 120
 
 [coder]              # the call that drafts the node's files
 model = "claude-haiku-5-5"
-max_tokens = 8000    # covers thinking and answer together on this model
+max_tokens = 16000   # covers thinking and answer together on this model
 thinking_budget = 0  # the live provider refuses anything else: thinking has no budget of its own here
 timeout_s = 120      # at most max_timeout_s
 
