@@ -362,6 +362,140 @@ class Asked(Cli):
         self.assertIn("HIDDEN TEXT: none", text)
 
 
+class After(Cli):
+    """A33: --after RUN shows the next run an earlier attempt, walled off as a guess, never the attempt alone."""
+
+    WALL = "EARLIER TRY"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.earlier = self.home / "earlier"
+        code, _, stderr = self._fake((BAD + ASK,), out=self.earlier)
+        self.assertEqual(code, 4, stderr)
+        self.asked.clear()
+
+    def _prompt(self, *extra) -> str:
+        code, _, stderr = self._fake((GOOD, PROSE), *extra)
+        self.assertEqual(code, 0, stderr)
+        return self.asked[0].prompt
+
+    def _refused(self, named: str, node="A1", run=None) -> None:
+        code, stdout, stderr = self._fake((GOOD, PROSE), "--after", str(run or self.earlier), node=node)
+        self.assertEqual((code, self.asked, self.out.exists()), (2, [], False), stderr)
+        self.assertIn(named, stderr)
+        self.assertNotIn(WORD, (stdout + stderr).lower())
+
+    # -- the questions and the attempt go in behind the wall, after the whole ordinary brief -- #
+    def test_questions_and_attempt_behind_the_wall(self) -> None:
+        for runner in ("plain", "langgraph"):
+            with self.subTest(runner=runner):
+                self.asked.clear()
+                code, _, stderr = self._fake((GOOD, PROSE), "--after", str(self.earlier), "--runner", runner,
+                                             out=self.home / runner)
+                self.assertEqual(code, 0, stderr)
+                prompt = self.asked[0].prompt
+                plain = build_brief(load_plan(self.plan), "A1").as_text()
+                self.assertTrue(prompt.startswith(plain))
+                walled = prompt.removeprefix(plain)
+                self.assertTrue(walled.strip().startswith(self.WALL))
+                for expected in ("a guess", "the SPEC is right", "QUESTION 1: Count the ticks.", "- from one",
+                                 "TAKEN FOR NOW: from zero", "--- timer/count.py ---\nonly one file\n"):
+                    self.assertIn(expected, walled)
+
+    # -- without --after nothing changes, even with an earlier run lying around -- #
+    def test_without_it_nothing_changes(self) -> None:
+        self.assertEqual(self._prompt(), build_brief(load_plan(self.plan), "A1").as_text())
+
+    # -- only the questions: not the report's other sections, and never the run's path -- #
+    def test_only_the_questions_part_of_the_report(self) -> None:
+        prompt = self._prompt("--after", str(self.earlier))
+        for absent in ("HELD", "NOT AFFECTED", "NEXT:", "BOUNDARY", "do not merge", str(self.home), "FEEDBACK"):
+            with self.subTest(absent=absent):
+                self.assertNotIn(absent, prompt)
+
+    # -- feedback comes with it: remarks between the questions, and feedback.txt -- #
+    def test_feedback_comes_with_it(self) -> None:
+        report = self.earlier / "questions.txt"
+        report.write_text(report.read_text(encoding="utf-8").replace(
+            "TAKEN FOR NOW: from zero", "TAKEN FOR NOW: from zero\n\n>> From one, please."), encoding="utf-8")
+        (self.earlier / "feedback.txt").write_text("The names are good, keep them.\n", encoding="utf-8")
+        prompt = self._prompt("--after", str(self.earlier))
+        self.assertIn(">> From one, please.", prompt)
+        self.assertIn("FEEDBACK on that try:\nThe names are good, keep them.", prompt)
+
+    # -- a try that wrote no file still brings its questions -- #
+    def test_an_ask_without_files(self) -> None:
+        alone = self.home / "alone"
+        self._fake((ASK,), out=alone)
+        self.asked.clear()
+        prompt = self._prompt("--after", str(alone))
+        self.assertIn("QUESTION 1: Count the ticks.", prompt)
+        self.assertNotIn("--- timer/count.py ---", prompt)
+
+    # -- the summary describes the new draft, so the old guess stays out of its call -- #
+    def test_the_summary_never_sees_the_guess(self) -> None:
+        self._prompt("--after", str(self.earlier))
+        self.assertEqual(len(self.asked), 2)
+        self.assertNotIn(self.WALL, self.asked[1].prompt)
+
+    # -- the re-ask still carries it -- #
+    def test_the_reask_carries_it(self) -> None:
+        self._fake((BAD, GOOD, PROSE), "--after", str(self.earlier))
+        self.assertIn(self.WALL, self.asked[1].prompt)
+
+    # -- the dry run shows it -- #
+    def test_dry_run_shows_it(self) -> None:
+        code, stdout, _ = self._main("--dry-run", "--after", str(self.earlier))
+        self.assertEqual(code, 0)
+        self.assertIn(self.WALL, stdout)
+
+    # -- another node's run, or the same id in another plan, is refused -- #
+    def test_another_nodes_run_is_refused(self) -> None:
+        self._refused("A1 ASKED: Tick counter", node="A0")
+        self.plan.write_text(PLAN.replace("Tick counter", "Tock counter"), encoding="utf-8")
+        self._refused("A1 ASKED: Tick counter")
+
+    # -- a run that did not ask, or no run at all, is refused -- #
+    def test_a_run_that_did_not_ask_is_refused(self) -> None:
+        drafted = self.home / "drafted"
+        self._fake((GOOD, PROSE), out=drafted)
+        self.asked.clear()
+        for run in (drafted, self.home / "nowhere"):
+            with self.subTest(run=run.name):
+                self._refused("questions.txt", run=run)
+
+    # -- a report whose questions cannot be found is refused, never sent as if there were none -- #
+    def test_a_damaged_report_is_refused(self) -> None:
+        report = self.earlier / "questions.txt"
+        whole = report.read_text(encoding="utf-8")
+        for label, damaged in (("no questions", whole.replace("QUESTION 1:", "Q:")),
+                               ("no end", whole.replace("\nATTEMPT:", "\nTRY:"))):
+            with self.subTest(case=label):
+                report.write_text(damaged, encoding="utf-8")
+                self._refused("no questions can be read")
+
+    # -- text that is not text is refused, not half-read -- #
+    def test_unreadable_text_is_refused(self) -> None:
+        (self.earlier / "feedback.txt").write_bytes(b"\xff\xfe")
+        self._refused("feedback.txt")
+
+    # -- a link that leads out of the run is not followed: it could show the model any file -- #
+    def test_a_link_out_of_the_run_is_refused(self) -> None:
+        (self.home / "private.txt").write_text("mine", encoding="utf-8")
+        (self.earlier / "feedback.txt").symlink_to(self.home / "private.txt")
+        self._refused("leads out of")
+
+    # -- the boundary check covers all of it before any call -- #
+    def test_the_boundary_covers_it(self) -> None:
+        for name in ("feedback.txt", "attempt/timer/count.py"):
+            with self.subTest(file=name):
+                path = self.earlier / name
+                before = path.read_text(encoding="utf-8") if path.exists() else ""
+                path.write_text("plumtree\n", encoding="utf-8")
+                self._refused("the prompt line")
+                path.write_text(before, encoding="utf-8")
+
+
 class RefusedBeforeAnyCall(Cli):
     """Exit 2, nothing asked, nothing written."""
 
@@ -569,6 +703,26 @@ class LiveRun(Cli):
         self.assertEqual(sorted(self._events()), ["reserve", "reserve", "settle", "settle"])
         self.assertIn("live", stdout)
         self.assertIn(str(self.ledger), stdout)
+
+    # -- A33: what --source and --after add reaches the real provider, not only the check before it -- #
+    def test_source_and_after_reach_the_model(self) -> None:
+        earlier, source = self.home / "earlier", self.home / "source"
+        self._fake((BAD + ASK,), out=earlier)
+        (source / "timer").mkdir(parents=True)
+        (source / "timer" / "clock.py").write_text("def made_up_tick() -> int:\n    return 0\n", encoding="utf-8")
+        self.replies = [(200, GOOD), (200, PROSE)]
+        code, _, stderr = self._main("--live", "--source", str(source), "--after", str(earlier))
+        self.assertEqual(code, 0, stderr)
+        sent = self.sent[0].content.decode("utf-8")
+        self.assertIn("made_up_tick", sent)
+        self.assertIn("EARLIER TRY", sent)
+
+    # -- A31: a live ask is one call on the real ledger, which is named and never copied -- #
+    def test_a_live_ask(self) -> None:
+        code, stdout, stderr = self._live(GOOD + ASK, PROSE)
+        self.assertEqual((code, len(self.sent), sorted(self._events())), (4, 1, ["reserve", "settle"]), stderr)
+        self.assertIn(str(self.ledger), stdout)
+        self.assertFalse((self.out / "ledger.jsonl").exists())
 
     # -- A13: a brief carrying a word on the boundary list never reaches the transport -- #
     def test_boundary_refused_before_sending(self) -> None:

@@ -85,7 +85,7 @@ def synthesize(plan: Plan, brief: Brief, coded: CoderResult, gate: GateReport,
                         for path in coded.written)
     response = provider.complete(Request(
         model=settings.model, system=SYSTEM,
-        prompt=f"{brief.as_text()}\nTHE FILES THAT WERE WRITTEN:\n{files}\n\nTHE FACTS:\n{facts_text}",
+        prompt=f"{brief.as_text(with_earlier=False)}\nTHE FILES THAT WERE WRITTEN:\n{files}\n\nTHE FACTS:\n{facts_text}",
         max_tokens=settings.max_tokens, thinking_budget=settings.thinking_budget,
         timeout_s=settings.timeout_s))
     refused = response.stop_reason == "refusal"

@@ -25,6 +25,7 @@ from pathlib import Path
 from weaver import Plan
 
 from tailorbird.brief import Brief, BriefError, Interface, build_brief
+from tailorbird.earlier import read_earlier
 
 # About 10k tokens: well inside the price's input bound, and a refusal rather than a trim above it.
 LIMIT_CHARS = 40_000
@@ -62,10 +63,12 @@ def extract(source: str, path: str) -> str:
     return "\n\n".join("\n".join(block) for block in blocks)
 
 
-def brief_for(plan: Plan, node_id: str, source: Path | None = None) -> Brief:
+def brief_for(plan: Plan, node_id: str, source: Path | None = None, after: Path | None = None) -> Brief:
     """The one way every runner and the command line builds a node's brief."""
     brief = build_brief(plan, node_id)
-    return attach_interfaces(brief, source) if source is not None else brief
+    if source is not None:
+        brief = attach_interfaces(brief, source)
+    return replace(brief, earlier=read_earlier(after, brief)) if after is not None else brief
 
 
 def attach_interfaces(brief: Brief, source: Path, *, limit_chars: int = LIMIT_CHARS) -> Brief:

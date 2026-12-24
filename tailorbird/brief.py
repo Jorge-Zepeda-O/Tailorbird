@@ -39,6 +39,25 @@ class Interface:
 
 
 @dataclass(frozen=True)
+class Earlier:
+    """An earlier try at the node that asked: never shown without its questions and the feedback given."""
+
+    questions: str
+    files: tuple[Interface, ...]
+    feedback: str = ""
+
+    def as_text(self) -> str:
+        sections = ["EARLIER TRY at this node, a guess made before its questions were answered. It is not part of "
+                    "the spec: where the two differ, the SPEC is right. Keep nothing only because it is here.",
+                    f"WHAT IT ASKED:\n{self.questions}"]
+        if self.feedback:
+            sections.append(f"FEEDBACK on that try:\n{self.feedback}")
+        if self.files:
+            sections.append("WHAT IT WROTE:\n\n" + "\n\n".join(f"--- {f.path} ---\n{f.text}" for f in self.files))
+        return "\n\n".join(sections)
+
+
+@dataclass(frozen=True)
 class Brief:
     plan_title: str
     plan_goal: str
@@ -52,6 +71,7 @@ class Brief:
     upstream: tuple[Upstream, ...]
     interfaces: tuple[Interface, ...] = ()  # only with a source; see tailorbird.interfaces
     not_shown: tuple[str, ...] = ()  # headers the shown ones include, but no upstream node lists
+    earlier: Earlier | None = None  # only when asked for; see tailorbird.earlier
 
     @property
     def gaps(self) -> tuple[str, ...]:
@@ -59,7 +79,7 @@ class Brief:
         present = {"notes": self.notes, "verify": self.verify, "files": self.files}
         return tuple(f"no {name}" for name, value in present.items() if not value)
 
-    def as_text(self) -> str:
+    def as_text(self, *, with_earlier: bool = True) -> str:
         """The brief as plain text, the same for the same plan every time.
 
         Decision handles are left out: they point into documents the reader of this
@@ -83,6 +103,8 @@ class Brief:
         if self.not_shown:
             sections.append(f"INCLUDED BUT NOT SHOWN: {', '.join(self.not_shown)}\n"
                             "(do not guess what these declare)")
+        if self.earlier and with_earlier:
+            sections.append(self.earlier.as_text())
         return "\n\n".join(sections) + "\n"
 
 

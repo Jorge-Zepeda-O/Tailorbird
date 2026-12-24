@@ -25,7 +25,8 @@ def questions_text(plan: Plan, facts: Consequences, coded: CoderResult) -> str:
         _section(f"HELD until {facts.id} is answered", (d.as_line() for d in facts.dependents)),
         _section("NOT AFFECTED, and free to go on", (f"- {n.id} [{n.status}] {n.title}" for n in free)),
         f"NEXT: write the answer into the notes of {facts.id} in the plan, so that the spec says it from now on, "
-        f"then run {facts.id} again. Until then, set its status to `blocked`.",
+        f"then run {facts.id} again. Until then, set its status to `blocked`. To show the next run this try as well, "
+        f"add `--after` and this folder; feedback on it goes between the questions above, or into feedback.txt here.",
     ]
     return "\n\n".join(sections) + "\n"
 

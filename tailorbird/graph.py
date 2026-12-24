@@ -41,6 +41,7 @@ class _State(TypedDict, total=False):
     node_id: str
     workspace: Path
     source: Path | None
+    after: Path | None
     brief: Brief
     facts: Consequences
     response: Response
@@ -51,7 +52,8 @@ class _State(TypedDict, total=False):
 
 
 def run_graph(plan: Plan, node_id: str, workspace: Path, provider: Provider,
-              coder: CoderSettings, synth: SynthSettings, source: Path | None = None) -> PipelineRun:
+              coder: CoderSettings, synth: SynthSettings, source: Path | None = None,
+              after: Path | None = None) -> PipelineRun:
     """Run one node through every stage. Stops after the coder if its files were not written.
 
     The graph runs sealed off from its surroundings. It starts in an empty
@@ -61,7 +63,7 @@ def run_graph(plan: Plan, node_id: str, workspace: Path, provider: Provider,
     """
     compiled = build_pipeline(provider, coder, synth)
     start: _State = {"plan": plan, "node_id": node_id, "workspace": Path(workspace), "source": source,
-                     "attempts": ()}
+                     "after": after, "attempts": ()}
 
     def sealed() -> _State:
         with tracing_context(enabled=False):
@@ -82,7 +84,7 @@ def build_pipeline(provider: Provider, coder: CoderSettings, synth: SynthSetting
                             "a run would send the plan and the model's answers there")
 
     def brief_node(state: _State) -> _State:
-        brief = brief_for(state["plan"], state["node_id"], state.get("source"))
+        brief = brief_for(state["plan"], state["node_id"], state.get("source"), state.get("after"))
         check_start(brief, state["workspace"])
         return {"brief": brief, "facts": compute_consequences(state["plan"], state["node_id"])}
 

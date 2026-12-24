@@ -70,7 +70,7 @@ TAILORBIRD_API_KEY=… python -m tailorbird run plan.toml A3 --out ~/runs/a3 --l
 
 Start with `--dry-run`: it prints the first call in full and its worst-case cost, and asks nothing. `--live` asks the real model. `--fake ANSWERS.json` runs the whole pipeline on scripted answers instead, at no cost.
 
-Exit codes: `0` a summary was written · `1` the run ended without one · `2` refused before any model was asked · `3` failed after a model was asked, including output that crosses the boundary.
+Exit codes: `0` a summary was written · `1` the run ended without one · `2` refused before any model was asked · `3` failed after a model was asked, including output that crosses the boundary · `4` the model asked a question.
 
 **Options**
 
@@ -79,9 +79,16 @@ Exit codes: `0` a summary was written · `1` the run ended without one · `2` re
 | `--out DIR` | Required. A new folder, outside any repository, for the run's output. |
 | `--config FILE` | The monthly limit, the timeout ceiling, the dated prices and each stage's bounds. Defaults to `~/.config/tailorbird/config.toml`, and a run without a config is refused. No value in it has a default; `config.example.toml` holds the ones chosen for the first live runs. |
 | `--source DIR` | A copy of the repository the plan describes. The interfaces of the files the node builds on are read from it and shown to the model, read-only. For Python that is the signatures, fields and constants; a C or C++ header is shown whole, comments included, and a project header it includes that isn't shown is named. |
+| `--after RUN` | The output folder of an earlier run of the same node that asked. Its questions, its attempt and your feedback go into the brief, marked as a guess. |
 | `--patterns FILE` | A boundary list, on top of any the config names. Repeatable: every list named is used together. |
 | `--allowed-handles FILE` | Cross-project handles such as `other:D-22` are refused, since they point into another project's private documents. List the few that may pass, one per line. Repeatable, and joined with the config's `allowed_handles`. |
 | `--runner plain\|langgraph` | `plain` by default. The LangGraph runner refuses to run while its tracing is switched on, since tracing would send each step to an outside service. |
+
+**When the spec can be read two ways.** The model may ask instead of guessing: up to three questions, each with the possible readings, the one it took for now, and the files that rest on it. You get `questions.txt`, and its best attempt in `attempt/`, never in `workspace/`, because it's a guess and not a draft. `questions.txt` also lists which nodes have to wait for your answer and which can go on, computed from the plan. To answer:
+
+1. Write the answer into the node's notes in the plan, so the spec says it from now on.
+2. Until you have one, set the node's status to `blocked`. Tailorbird then refuses that node and everything that builds on it.
+3. Run the node again. If the attempt was worth keeping in mind, add `--after` with the earlier run's folder. Your feedback comes along too: write it between the questions, or in a `feedback.txt` beside them.
 
 **About C and C++ projects.** A header already is an interface, so the model gets to read it as you wrote it. A `.cpp` file is only named. Tailorbird only creates files, for now, so it can't add a new source to your `CMakeLists.txt`. Let the build find new files itself, with `file(GLOB … CONFIGURE_DEPENDS)`. In an ESP-IDF component, use `SRC_DIRS` and run `idf.py reconfigure` after adding a file: without it, the build quietly leaves the new file out. Listing planned files ahead of time doesn't work, because CMake refuses a listed source that doesn't exist yet. Headers from outside the project, such as a vendor's, aren't shown, so put those calls behind a small header of your own that later nodes build on.
 

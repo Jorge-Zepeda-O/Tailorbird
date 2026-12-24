@@ -73,6 +73,9 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--source", type=Path, metavar="DIR",
                      help="a copy of the repository the plan describes: the interfaces of the files the node "
                           "builds on are read from it and shown to the model, read-only")
+    run.add_argument("--after", type=Path, metavar="RUN",
+                     help="the output folder of an earlier run of this node that asked: its questions, its attempt "
+                          "and any feedback (feedback.txt beside questions.txt) go into the brief, marked as a guess")
     run.add_argument("--patterns", type=Path, metavar="FILE", action="append", default=[],
                      help="a boundary list: words that must never leave the machine, one regex per line; "
                           "joined with the config's boundary_patterns, and at least one list is required")
@@ -114,7 +117,7 @@ def _run(args: argparse.Namespace) -> int:
     config = _config(args.config)
     patterns = _patterns([*config.boundary_patterns, *args.patterns],
                          [*config.allowed_handles, *args.allowed_handles])
-    plan, brief = _brief(args.plan, args.node, args.source)
+    plan, brief = _brief(args.plan, args.node, args.source, args.after)
     out = Path(args.out)
     if os.path.lexists(out):  # a dangling link exists too: writing through it would fail after a paid call
         raise Refused(f"{out} already exists; a run only writes into a new folder")
@@ -136,8 +139,8 @@ def _run(args: argparse.Namespace) -> int:
         _dry_run(brief, first, config, args.runner)
         return 0
     if args.live:
-        return _live_run(plan, brief, out, config, args.runner, args.source, patterns)
-    return _fake_run(plan, brief, out, config, args.runner, _read_answers(args.fake), args.source, patterns)
+        return _live_run(plan, brief, out, config, args.runner, args.source, args.after, patterns)
+    return _fake_run(plan, brief, out, config, args.runner, _read_answers(args.fake), args.source, args.after, patterns)
 
 
 def _patterns(paths: list[Path], allowed: list[Path]) -> Patterns:
@@ -168,10 +171,10 @@ def _config(given: Path | None) -> Config:
         raise Refused(str(problem)) from None  # the loader names the file in every refusal
 
 
-def _brief(path: Path, node_id: str, source: Path | None) -> tuple[Plan, Brief]:
+def _brief(path: Path, node_id: str, source: Path | None, after: Path | None) -> tuple[Plan, Brief]:
     try:
         plan = load_plan(path)
-        return plan, brief_for(plan, node_id, source)
+        return plan, brief_for(plan, node_id, source, after)
     except (PlanError, BriefError) as problem:
         raise Refused(str(problem)) from None
     except OSError as problem:
@@ -189,17 +192,17 @@ def _read_answers(path: Path) -> list[str | Response]:
 
 
 def _fake_run(plan: Plan, brief: Brief, out: Path, config: Config, runner: str,
-              answers: list[str | Response], source: Path | None, patterns: Patterns) -> int:
+              answers: list[str | Response], source: Path | None, after: Path | None, patterns: Patterns) -> int:
     with tempfile.TemporaryDirectory(prefix="tailorbird-fake-ledger-") as scratch:
         ledger = Path(scratch) / "ledger.jsonl"
         create_ledger(ledger)
         provider = GuardedProvider(CappedProvider(FakeProvider(answers), ledger, config.cap), patterns)
         return _execute(plan, brief, out, config, runner, provider, "scripted answers", ledger,
-                        own_ledger=True, source=source, patterns=patterns)
+                        own_ledger=True, source=source, after=after, patterns=patterns)
 
 
 def _live_run(plan: Plan, brief: Brief, out: Path, config: Config, runner: str, source: Path | None,
-              patterns: Patterns) -> int:
+              after: Path | None, patterns: Patterns) -> int:
     from tailorbird import anthropic_provider as live  # the SDK is loaded only for a live run
 
     for name, stage in (("coder", config.coder), ("summary", config.synth)):
@@ -216,15 +219,16 @@ def _live_run(plan: Plan, brief: Brief, out: Path, config: Config, runner: str, 
     except ProviderError as problem:
         raise Refused(str(problem)) from None
     return _execute(plan, brief, out, config, runner, provider, "live", ledger, own_ledger=False, source=source,
-                    patterns=patterns)
+                    after=after, patterns=patterns)
 
 
 def _execute(plan: Plan, brief: Brief, out: Path, config: Config, runner: str, provider: GuardedProvider,
-             mode: str, ledger: Path, *, own_ledger: bool, source: Path | None, patterns: Patterns) -> int:
+             mode: str, ledger: Path, *, own_ledger: bool, source: Path | None, after: Path | None,
+             patterns: Patterns) -> int:
     """Runs the pipeline. A run's own ledger is copied beside its output; the real one is only named."""
     try:
         run = run_pipeline(plan, brief.id, out / "workspace", provider, config.coder, config.synth, runner,
-                           source=source)
+                           source=source, after=after)
     except (*_STAGE_ERRORS, OSError) as problem:  # A26: a file error after a call is a failure, not a traceback
         if not provider.passed:
             raise Refused(str(problem)) from None
