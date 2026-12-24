@@ -105,6 +105,37 @@ class Refusals(unittest.TestCase):
         self.assertEqual(_build(_small_plan(), "M1").kind, "merge")
 
 
+class OnHold(unittest.TestCase):
+    """A32: nothing is drafted while the node, or anything it builds on, is `blocked` in the plan."""
+
+    def _with_blocked(self, *blocked: str):
+        links = {"A1": {"deps": ["A0"]}, "A2": {"runtime_deps": ["A1"]}, "A3": {"deps": ["A2"]}}
+        return _plan(*({"id": n, "title": f"Part {n}", "status": "blocked" if n in blocked else "todo",
+                        **links.get(n, {})} for n in ("A0", "A1", "A2", "A3", "B1")))
+
+    def test_the_node_or_anything_upstream_holds_it_over_either_seam(self) -> None:
+        from tailorbird.brief import BriefError
+
+        # (node, blocked): itself, direct over each seam, and further up through both.
+        for node, blocked in (("A1", "A1"), ("A1", "A0"), ("A2", "A1"), ("A3", "A2"), ("A3", "A1"), ("A3", "A0")):
+            with self.subTest(node=node, blocked=blocked), self.assertRaises(BriefError) as caught:
+                _build(self._with_blocked(blocked), node)
+            self.assertIn(f"{blocked} (Part {blocked})", str(caught.exception))
+
+    def test_every_blocked_node_is_named(self) -> None:
+        from tailorbird.brief import BriefError
+
+        with self.assertRaises(BriefError) as caught:
+            _build(self._with_blocked("A0", "A2", "B1"), "A3")
+        self.assertIn("A0 (Part A0), A2 (Part A2)", str(caught.exception))
+        self.assertNotIn("B1", str(caught.exception))
+
+    def test_a_blocked_node_elsewhere_or_downstream_changes_nothing(self) -> None:
+        for blocked in ("B1", "A2", "A3"):
+            with self.subTest(blocked=blocked):
+                self.assertEqual(_build(self._with_blocked(blocked), "A1"), _build(self._with_blocked(), "A1"))
+
+
 class Gaps(unittest.TestCase):
     """What a later stage would miss, reported but never guessed at."""
 

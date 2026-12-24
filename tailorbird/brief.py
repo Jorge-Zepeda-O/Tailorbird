@@ -91,6 +91,10 @@ def build_brief(plan: Plan, node_id: str) -> Brief:
     node = _find(plan, node_id)
     if node.kind == "release":
         raise BriefError(f"node {node_id!r} is a release: it marks a version and has nothing to draft")
+    held_by = _blocked(plan, node)
+    if held_by:
+        raise BriefError(f"node {node_id!r} waits for an answer; blocked in the plan: "
+                         + ", ".join(f"{other.id} ({other.title})" for other in held_by))
     return Brief(
         plan_title=plan.title,
         plan_goal=plan.goal,
@@ -111,6 +115,16 @@ def _find(plan: Plan, node_id: str) -> Node:
     except KeyError:
         known = ", ".join(n.id for n in plan.nodes)
         raise BriefError(f"no node {node_id!r} in plan {plan.title!r} (it has: {known})") from None
+
+
+def _blocked(plan: Plan, node: Node) -> tuple[Node, ...]:
+    """The node itself and everything it builds on, near or far and over both seams, where `blocked`."""
+    upstream, pending = {node.id}, [node]
+    while pending:
+        new = {dep.id for dep in pending.pop().deps} - upstream
+        upstream |= new
+        pending += [plan.node(other) for other in new]
+    return tuple(n for n in plan.nodes if n.id in upstream and n.status == "blocked")
 
 
 def _upstream(node: Node, seam: str) -> Upstream:

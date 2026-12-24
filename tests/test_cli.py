@@ -437,6 +437,20 @@ class RefusedBeforeAnyCall(Cli):
         self._refused(code, stderr, "limit")
 
 
+class OnHold(Cli):
+    # -- A32: a node that waits for an answer, its own or one upstream, is refused in every mode -- #
+    def test_blocked_is_refused(self) -> None:
+        cases = {"A0": ('status = "done"', 'status = "blocked"'),
+                 "A1": ('title = "Tick counter"', 'title = "Tick counter"\nstatus = "blocked"')}
+        for blocked, (old, new) in cases.items():
+            for mode in (("--dry-run",), ("--fake", str(self._answers(GOOD, PROSE))), ("--live",)):
+                with self.subTest(blocked=blocked, mode=mode[0]):
+                    self.plan.write_text(PLAN.replace(old, new), encoding="utf-8")
+                    code, _, stderr = self._main(*mode)
+                    self.assertEqual((code, self.asked, self.out.exists()), (2, [], False), stderr)
+                    self.assertIn(f"blocked in the plan: {blocked} (", stderr)
+
+
 class DefaultConfig(Cli):
     """Without --config, the run reads ~/.config/tailorbird/config.toml, with the same checks."""
 
