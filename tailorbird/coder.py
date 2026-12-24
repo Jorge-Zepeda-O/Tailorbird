@@ -7,7 +7,7 @@ when every check passes, and only into a folder that did not exist before.
 
 An answer may also ask: up to three questions, beside a best attempt that may be
 incomplete. That is neither a draft nor a failure. It is not asked again, and
-none of it goes into the workspace.
+its files go into `attempt/`, beside the workspace that is never made.
 
 The stage comes in pieces a runner can wire: `check_start`, `ask`, `check`,
 `may_reask` and `settle`. `run_coder` is those pieces in a plain loop.
@@ -94,7 +94,9 @@ class CoderResult:
     workspace: Path | None
     usage: Usage
     answers: tuple[str, ...]
-    questions: tuple[Question, ...] = ()  # set only for an ask
+    questions: tuple[Question, ...] = ()  # set only for an ask, as are the next two
+    attempt: Path | None = None  # the folder of the guess; None when the ask held no file
+    attempted: tuple[str, ...] = ()
 
     @property
     def asked(self) -> bool:
@@ -147,13 +149,19 @@ def run_coder(brief: Brief, provider: Provider, workspace: Path, settings: Coder
     return settle(brief, workspace, attempts)
 
 
+def attempt_folder(workspace: Path) -> Path:
+    """Where an ask's files go: beside the workspace, under a name nobody merges by habit."""
+    return Path(workspace).with_name("attempt")
+
+
 def check_start(brief: Brief, workspace: Path) -> None:
     """Refuse a run that could not end well, before any model is asked."""
     workspace = Path(workspace)
     if not brief.files:
         raise CoderError(f"node {brief.id} declares no files, so no answer could be checked")
-    if workspace.exists():
-        raise CoderError(f"workspace {workspace} already exists; the stage only writes into a new folder")
+    for folder in (workspace, attempt_folder(workspace)):
+        if folder.exists():
+            raise CoderError(f"workspace {folder} already exists; the stage only writes into a new folder")
     for folder in workspace.resolve().parents:
         if (folder / ".git").exists():
             raise CoderError(f"workspace {workspace} would sit inside the repository at {folder}")
@@ -187,7 +195,8 @@ def check(brief: Brief, response: Response) -> Attempt:
 
 
 def settle(brief: Brief, workspace: Path, attempts: tuple[Attempt, ...]) -> CoderResult:
-    """Close the stage: the files are written only when the last answer is a draft that passed its check."""
+    """Close the stage. A draft that passed its check goes into the workspace, an ask's files into `attempt/`,
+    and a failed answer nowhere."""
     if not attempts:
         raise CoderError(f"node {brief.id} has no answer to settle")
     workspace = Path(workspace)
@@ -195,12 +204,18 @@ def settle(brief: Brief, workspace: Path, attempts: tuple[Attempt, ...]) -> Code
     drafted = last.ok and not last.asked
     if drafted:
         _write(workspace, brief.files, last.blocks)
+    given = {block.path for block in last.blocks}
+    attempted = tuple(path for path in brief.files if path in given) if last.asked else ()
+    attempt = attempt_folder(workspace) if attempted else None
+    if attempt:
+        _write(attempt, attempted, last.blocks)
     usage = Usage(sum(a.response.usage.input_tokens for a in attempts),
                   sum(a.response.usage.output_tokens for a in attempts),
                   sum(a.response.usage.thinking_tokens for a in attempts))
     return CoderResult(ok=drafted, refused=last.refused, attempts=len(attempts), problems=last.problems,
                        written=brief.files if drafted else (), workspace=workspace if drafted else None,
-                       usage=usage, answers=tuple(a.response.text for a in attempts), questions=last.questions)
+                       usage=usage, answers=tuple(a.response.text for a in attempts), questions=last.questions,
+                       attempt=attempt, attempted=attempted)
 
 
 def _parse(text: str) -> tuple[list[_Block], list[_RawQuestion]]:

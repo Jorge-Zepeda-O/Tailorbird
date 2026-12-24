@@ -6,7 +6,7 @@ fake run can never count against the real month. `--dry-run` shows the first
 prompt and the worst-case cost and asks nothing.
 
 Exit codes: 0 a summary was written · 1 the run ended without one · 2 refused
-before any model was asked · 3 failed after a model was asked.
+before any model was asked · 3 failed after a model was asked · 4 the model asked.
 
 Everything here is made up: the plan, the prices, the answers.
 """
@@ -96,7 +96,17 @@ source = "a made-up price list"
 GOOD = ("=== FILE: timer/count.py ===\ndef count():\n    return 1\n=== END FILE ===\n"
         "=== FILE: tests/test_count.py ===\nimport unittest\n=== END FILE ===\n")
 BAD = "=== FILE: timer/count.py ===\nonly one file\n=== END FILE ===\n"
+ASK = ("=== QUESTION ===\nSPEC: Count the ticks.\nREADINGS:\n- from zero\n- from one\nTAKEN: from zero\n"
+       "FILES: timer/count.py, tests/test_count.py\n=== END QUESTION ===\n")
 PROSE = "The counter is drafted."
+# A31: what surrounds A1 when it asks: a dependent over each seam, one further on, and a lane of its own.
+AROUND = "".join(f'\n[[node]]\nid = "{n}"\ntitle = "{t}"\nstatus = "{s}"\n{d}\nscope = "L"\namount = "1"\n'
+                 f'complexity = "T"\n' for n, t, s, d in (
+                     ("B1", "Shows the count", "todo", 'deps = ["A1"]'),
+                     ("B2", "Reads the count", "doing", 'runtime_deps = ["A1"]'),
+                     ("B3", "Sums it up", "todo", 'deps = ["B2"]'),
+                     ("C1", "Paint the lid", "todo", ""),
+                     ("C2", "Buy the tea", "done", "")))
 # A13: the made-up word on the boundary list, and the list itself (its pattern sits on line 2).
 WORD = "plumtree"
 PATTERNS = "# made-up list\nplum ?tree\n"
@@ -246,6 +256,110 @@ class Outcomes(Cli):
         # A16: the run's own ledger is kept beside its output after a failure too, both calls on it.
         ledger = (self.out / "ledger.jsonl").read_text(encoding="utf-8")
         self.assertEqual(ledger.count('"event": "reserve"'), 2)
+
+
+class Asked(Cli):
+    """A31: the model asked. The attempt is kept apart, the dependents are held, and the exit code says so."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.plan.write_text(PLAN + AROUND, encoding="utf-8")
+
+    def _on_disk(self, out=None) -> list[str]:
+        out = out or self.out
+        return sorted(p.relative_to(out).as_posix() for p in out.rglob("*") if p.is_file())
+
+    def _section(self, name: str) -> str:
+        """One section of questions.txt: from its heading to the next blank line."""
+        text = (self.out / "questions.txt").read_text(encoding="utf-8")
+        self.assertEqual(text.count(f"\n{name}"), 1, text)
+        return text.split(f"\n{name}", 1)[1].split("\n\n", 1)[0]
+
+    # -- exit 4, one call, the attempt apart, and neither a gate nor a summary, with either runner -- #
+    def test_an_ask(self) -> None:
+        for runner in ("plain", "langgraph"):
+            with self.subTest(runner=runner):
+                out = self.home / f"out-{runner}"
+                self.asked.clear()
+                code, stdout, stderr = self._fake((GOOD + ASK, PROSE), "--runner", runner, out=out)
+                self.assertEqual((code, len(self.asked), stderr), (4, 1, ""))
+                self.assertEqual(self._on_disk(out), ["attempt/tests/test_count.py", "attempt/timer/count.py",
+                                                      "ledger.jsonl", "questions.txt"])
+                self.assertIn(str(out / "questions.txt"), stdout)
+                self.assertIn("asked 1 question", stdout)
+
+    # -- an ask with no file at all still leaves its questions and its ledger -- #
+    def test_an_ask_without_files(self) -> None:
+        code, _, stderr = self._fake((ASK,))
+        self.assertEqual(code, 4, stderr)
+        self.assertEqual(self._on_disk(), ["ledger.jsonl", "questions.txt"])
+        self.assertIn("none", self._section("ATTEMPT"))
+
+    # -- each question is shown with its four parts, and with what became of the files that rest on it -- #
+    def test_the_questions_are_written_out(self) -> None:
+        self._fake((BAD + ASK + ASK.replace("from zero", "from two"),))
+        first, second = self._section("QUESTION 1"), self._section("QUESTION 2")
+        for expected in ("Count the ticks.", "- from zero", "- from one", "TAKEN FOR NOW: from zero",
+                         "timer/count.py", "tests/test_count.py (not in the attempt)"):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, first)
+        self.assertNotIn("timer/count.py (not", first)
+        self.assertIn("TAKEN FOR NOW: from two", second)
+
+    # -- the attempt is walled off as a guess -- #
+    def test_the_attempt_is_called_a_guess(self) -> None:
+        self._fake((BAD + ASK,))
+        attempt = self._section("ATTEMPT")
+        self.assertIn("guess", attempt)
+        self.assertIn("timer/count.py", attempt)
+
+    # -- held: every dependent, over both seams, near or far; computed, never the model's -- #
+    def test_the_dependents_are_held(self) -> None:
+        self._fake((GOOD + ASK,))
+        held = self._section("HELD")
+        for node in ("B1", "B2", "B3", "V1"):
+            with self.subTest(held=node):
+                self.assertIn(f"- {node} [", held)
+        for node in ("A0", "A1", "C1", "C2"):
+            with self.subTest(not_held=node):
+                self.assertNotIn(f"- {node} ", held)
+
+    # -- not affected: the other unfinished nodes, so an unrelated lane goes on -- #
+    def test_the_rest_goes_on(self) -> None:
+        self._fake((GOOD + ASK,))
+        free = self._section("NOT AFFECTED")
+        self.assertIn("- C1 [todo] Paint the lid", free)
+        for node in ("A0", "A1", "B1", "B2", "B3", "V1", "C2"):
+            with self.subTest(node=node):
+                self.assertNotIn(f"- {node} ", free)
+
+    # -- a question cannot pass itself off as a computed section: its text never starts a line -- #
+    def test_a_question_cannot_write_its_own_heading(self) -> None:
+        self._fake((GOOD + ASK.replace("SPEC: Count the ticks.", "SPEC: Count.\nHELD: nothing at all"),))
+        self.assertIn("- B1 [", self._section("HELD"))
+
+    # -- a listed word or a hidden character, in a question or in the attempt, is still exit 3 -- #
+    def test_the_boundary_covers_an_ask(self) -> None:
+        cases = {"word in a question": (GOOD + ASK.replace("from one", "from plumtree"), "the questions line", "BOUNDARY"),
+                 "word in the attempt": (GOOD.replace("return 1", "return plumtree") + ASK, "timer/count.py line 2", "BOUNDARY"),
+                 "hidden in a question": (GOOD + ASK.replace("from one", "from \u202eone"), "the questions line", "HIDDEN TEXT"),
+                 "hidden in the attempt": (GOOD.replace("return 1", "return 1\u200b") + ASK, "timer/count.py line 2",
+                                           "HIDDEN TEXT")}
+        for label, (answer, place, section) in cases.items():
+            with self.subTest(case=label):
+                out = self.home / label.replace(" ", "-")
+                code, stdout, stderr = self._fake((answer,), out=out)
+                self.assertEqual(code, 3, stderr)
+                self.assertIn(place, stderr)
+                self.assertNotIn(WORD, (stdout + stderr).lower())
+                self.assertIn(f"{section}: FAILED", (out / "questions.txt").read_text(encoding="utf-8"))
+
+    # -- a clean ask says that it was checked -- #
+    def test_a_clean_ask_was_checked(self) -> None:
+        self._fake((GOOD + ASK,))
+        text = (self.out / "questions.txt").read_text(encoding="utf-8")
+        self.assertIn("BOUNDARY: clean (the attempt and the questions, against 1 pattern)", text)
+        self.assertIn("HIDDEN TEXT: none", text)
 
 
 class RefusedBeforeAnyCall(Cli):

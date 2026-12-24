@@ -9,7 +9,8 @@ run never counts against the real month. `--dry-run` shows the first call and th
 worst case and asks nothing.
 
 Exit codes: 0 a summary was written · 1 the run ended without one · 2 refused
-before any model was asked · 3 failed after a model was asked.
+before any model was asked · 3 failed after a model was asked · 4 the model asked
+a question: read questions.txt.
 """
 
 from __future__ import annotations
@@ -35,6 +36,7 @@ from tailorbird.gate import GateError, plan_checks
 from tailorbird.interfaces import brief_for
 from tailorbird.pipeline import RUNNERS, PipelineError, PipelineRun, run_pipeline
 from tailorbird.provider import FakeProvider, ProviderError, Request, Response, Usage
+from tailorbird.questions import questions_text
 from tailorbird.spend import CappedProvider, cost_usd, create_ledger, input_token_bound, worst_case_usd
 from tailorbird.synthesizer import SynthError
 
@@ -231,6 +233,12 @@ def _execute(plan: Plan, brief: Brief, out: Path, config: Config, runner: str, p
         if isinstance(problem, BoundaryRefused):
             problem = _drafts_crossed(patterns, out / "workspace", problem)
         return _failed(problem, provider.passed, out)
+    shown = f"ledger of this run: {out / 'ledger.jsonl'}" if own_ledger else f"ledger (every live run): {ledger}"
+    if run.asked:
+        code = _asked(plan, run, out, patterns, provider.passed, f"runner: {runner}", mode, shown)
+        if own_ledger:
+            _keep(ledger, out)
+        return code
     if not run.ok:
         return _no_summary(run)
     summary = run.summary.as_text()
@@ -242,19 +250,46 @@ def _execute(plan: Plan, brief: Brief, out: Path, config: Config, runner: str, p
         _keep(ledger, out)
     calls = provider.passed
     if crossed or hidden:
-        what = " and ".join(name for name, found in (("crosses the boundary", crossed),
-                                                     ("holds text that does not show as itself", hidden)) if found)
-        print(f"tailorbird: {brief.id}: the output {what} after {calls} model call"
+        print(f"tailorbird: {brief.id}: the output {_what_failed(crossed, hidden)} after {calls} model call"
               f"{'s' * (calls != 1)}; the gate fails. Read before passing anything on:\n"
               f"{describe(crossed + hidden)}\ngate: {out / 'gate.txt'}", file=sys.stderr)
         return 3
-    shown = f"ledger of this run: {out / 'ledger.jsonl'}" if own_ledger else f"ledger (every live run): {ledger}"
     print(f"tailorbird: {brief.id} {brief.title}: summary written "
           f"(runner: {runner}, {calls} model call{'s' * (calls != 1)}, {mode})\n"
           f"READ FIRST: {out / 'gate.txt'}  (nothing in the workspace has been run)\n"
           f"summary: {out / 'summary.txt'}\n"
           f"{shown}")
     return 0
+
+
+def _asked(plan: Plan, run: PipelineRun, out: Path, patterns: Patterns, calls: int, runner: str, mode: str,
+           shown: str) -> int:
+    """The model asked: its questions are written out, and checked as a draft and a summary would be."""
+    text = questions_text(plan, run.facts, run.coded)
+    crossed, hidden = patterns.scan(text, "the questions"), hidden_characters(text, "the questions")
+    if run.coded.attempt:
+        crossed += scan_workspace(patterns, run.coded.attempt)
+        hidden += hidden_in_workspace(run.coded.attempt)
+    checked = "the attempt and the questions"
+    path = out / "questions.txt"
+    out.mkdir(parents=True, exist_ok=True)  # an ask without files has written nothing yet
+    _write(path, text + _boundary_section(crossed, patterns, checked) + _hidden_section(hidden, checked))
+    count, plural = len(run.coded.questions), "s" * (len(run.coded.questions) != 1)
+    if crossed or hidden:
+        print(f"tailorbird: {run.brief.id} asked {count} question{plural}, but the output "
+              f"{_what_failed(crossed, hidden)} after {calls} model call{'s' * (calls != 1)}. "
+              f"Read before passing anything on:\n{describe(crossed + hidden)}\nquestions: {path}", file=sys.stderr)
+        return 3
+    attempt = f"{run.coded.attempt}  (a guess, not a draft; nothing in it has been run)" if run.coded.attempt else "none"
+    print(f"tailorbird: {run.brief.id} {run.brief.title}: asked {count} question{plural}, so there is no draft "
+          f"({runner}, {calls} model call{'s' * (calls != 1)}, {mode})\n"
+          f"READ FIRST: {path}\nattempt: {attempt}\n{shown}")
+    return 4
+
+
+def _what_failed(crossed: tuple[Hit, ...], hidden: tuple[Hit, ...]) -> str:
+    return " and ".join(name for name, found in (("crosses the boundary", crossed),
+                                                 ("holds text that does not show as itself", hidden)) if found)
 
 
 def _drafts_crossed(patterns: Patterns, workspace: Path, refused: BoundaryRefused) -> Exception:
@@ -266,17 +301,18 @@ def _drafts_crossed(patterns: Patterns, workspace: Path, refused: BoundaryRefuse
                            + describe(hits))
 
 
-def _boundary_section(hits: tuple[Hit, ...], patterns: Patterns) -> str:
+def _boundary_section(hits: tuple[Hit, ...], patterns: Patterns,
+                      checked: str = "the drafted files and the summary") -> str:
     if hits:
         return "\nBOUNDARY: FAILED. These lines match the boundary list; nothing here may be passed on:\n" \
                + describe(hits) + "\n"
     count = len(patterns.entries)
-    return f"\nBOUNDARY: clean (the drafted files and the summary, against {count} pattern{'s' * (count != 1)})\n"
+    return f"\nBOUNDARY: clean ({checked}, against {count} pattern{'s' * (count != 1)})\n"
 
 
-def _hidden_section(hits: tuple[Hit, ...]) -> str:
+def _hidden_section(hits: tuple[Hit, ...], checked: str = "the drafted files and the summary") -> str:
     if not hits:
-        return "HIDDEN TEXT: none (every character in the drafted files and the summary shows as itself)\n"
+        return f"HIDDEN TEXT: none (every character in {checked} shows as itself)\n"
     return ("HIDDEN TEXT: FAILED. These lines hold characters that do not show as themselves (bidi controls, "
             "terminal escapes, a bare carriage return, zero-width characters), so what you read is not what "
             "runs. Open them in a hex view before trusting anything:\n" + describe(hits) + "\n")
@@ -294,8 +330,8 @@ def _write(path: Path, text: str) -> None:
 
 
 def _failed(problem: Exception, calls: int, out: Path) -> int:
-    left = (f"left behind: {out / 'workspace'} (not run, not summarised)"
-            if (out / "workspace").exists() else "nothing was written")
+    folders = [str(folder) for folder in (out / "workspace", out / "attempt") if folder.exists()]
+    left = f"left behind: {', '.join(folders)} (not run, not summarised)" if folders else "nothing was written"
     print(f"tailorbird: failed after {calls} model call{'s' * (calls != 1)}: {problem}\n{left}", file=sys.stderr)
     return 3
 

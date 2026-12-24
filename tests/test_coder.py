@@ -331,12 +331,32 @@ class Questions(Stage):
     def test_an_ask_is_never_asked_again_and_never_lands_in_the_workspace(self) -> None:
         for label, files in (("whole attempt", _good()), ("part of one", _block("timer/count.py")), ("none", "")):
             with self.subTest(case=label):
-                result = self._run(files + _question(), _good())
+                workspace = self.home / label / "workspace"
+                result = self._run(files + _question(), _good(), workspace=workspace)
                 self.assertEqual((len(self.provider.requests), result.attempts), (1, 1))
                 self.assertEqual((result.ok, result.asked, result.refused, result.problems, result.workspace,
                                   result.written), (False, True, False, (), None, ()))
                 self.assertEqual(len(result.questions), 1)
-                self.assertFalse(self.workspace.exists())
+                self.assertFalse(workspace.exists())
+
+    def test_the_attempt_lands_beside_the_workspace_under_its_own_name(self) -> None:
+        cases = {"whole": (_good(count="guess\n"), DECLARED), "part": (_block("timer/count.py", "guess\n"), DECLARED[:1])}
+        for label, (files, attempted) in cases.items():
+            with self.subTest(case=label):
+                run = self.home / label
+                result = self._run(files + _question(), workspace=run / "workspace")
+                self.assertEqual((result.attempt, result.attempted), (run / "attempt", attempted))
+                self.assertEqual((run / "attempt" / "timer/count.py").read_text(), "guess\n")
+                self.assertEqual(sorted(str(p.relative_to(run)) for p in run.rglob("*") if p.is_file()),
+                                 sorted(f"attempt/{path}" for path in attempted))
+
+    def test_an_ask_without_files_leaves_no_attempt_folder(self) -> None:
+        result = self._run(_question())
+        self.assertEqual((result.attempt, result.attempted, list(self.home.iterdir())), (None, (), []))
+
+    def test_a_draft_has_no_attempt(self) -> None:
+        result = self._run(_good())
+        self.assertEqual((result.attempt, result.attempted), (None, ()))
 
     def test_a_malformed_question_gets_the_one_reask(self) -> None:
         result = self._run(_question(taken=""), _good() + _question())
@@ -443,6 +463,10 @@ class RefusedBeforeAnyCall(Stage):
         (self.workspace / "keep.txt").write_text("mine")
         self._assert_no_call()
         self.assertEqual(self._on_disk(), ["run1/keep.txt"])
+
+    def test_an_earlier_attempt_beside_the_workspace_is_refused(self) -> None:
+        (self.home / "attempt").mkdir()
+        self.assertIn("already exists", self._assert_no_call())
 
     def test_a_workspace_inside_a_repository_is_refused(self) -> None:
         (self.home / "repo" / ".git").mkdir(parents=True)

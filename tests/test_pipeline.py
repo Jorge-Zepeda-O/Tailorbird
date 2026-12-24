@@ -22,12 +22,16 @@ ASSESSED = {"scope": "L", "amount": "F", "complexity": "E"}
 GOOD = ("=== FILE: timer/count.py ===\ndef count():\n    return 1\n=== END FILE ===\n"
         "=== FILE: tests/test_count.py ===\nimport unittest\n=== END FILE ===\n")
 BAD = "=== FILE: timer/count.py ===\nmarker-of-first-answer\n=== END FILE ===\n"
+ASK = ("=== QUESTION ===\nSPEC: Count the ticks.\nREADINGS:\n- from zero\n- from one\nTAKEN: from zero\n"
+       "FILES: timer/count.py, tests/test_count.py\n=== END QUESTION ===\n")
 PROSE = "The counter is drafted."
 REFUSAL = Response("", Usage(5, 0, 0), stop_reason="refusal")
 CODER = CoderSettings("coder-model", 4000, 1000, 90.0)
 SYNTH = SynthSettings("synth-model", 800, 0, 60.0)
 SCENARIOS = {"happy path": (GOOD, PROSE), "one re-ask": (BAD, GOOD, PROSE),
-             "stopped at the bound": (BAD, BAD, GOOD, PROSE), "refusal": (REFUSAL, GOOD, PROSE)}
+             "stopped at the bound": (BAD, BAD, GOOD, PROSE), "refusal": (REFUSAL, GOOD, PROSE),
+             "an ask": (GOOD + ASK, PROSE), "an ask with one file": (BAD + ASK, PROSE),
+             "an ask alone": (ASK, PROSE), "an ask after a re-ask": (BAD, GOOD + ASK, PROSE)}
 
 
 def _plan():
@@ -59,10 +63,11 @@ class Runners(unittest.TestCase):
         """Everything a run reports and leaves behind, with the folder name taken out."""
         self.runs = getattr(self, "runs", 0) + 1
         folder = self.home / f"run{self.runs}"
-        run = self._run(answers, name=folder.name, runner=runner)
+        run = self._run(answers, name=f"{folder.name}/workspace", runner=runner)
         files = {str(p.relative_to(folder)): p.read_text() for p in sorted(folder.rglob("*")) if p.is_file()}
         return {
-            "ok": run.ok, "brief": run.brief.as_text(), "facts": run.facts.as_text(),
+            "ok": run.ok, "asked": run.asked, "questions": run.coded.questions, "attempted": run.coded.attempted,
+            "brief": run.brief.as_text(), "facts": run.facts.as_text(),
             "coder": (run.coded.ok, run.coded.refused, run.coded.attempts, run.coded.problems,
                       run.coded.written, run.coded.usage, run.coded.answers),
             "gate": run.gate and (run.gate.node_id, run.gate.verify, run.gate.files, run.gate.links),
@@ -84,14 +89,21 @@ class TheSameEitherWay(Runners):
 
     def test_the_scenarios_end_as_they_should(self) -> None:
         expected = {"happy path": (True, 1, 2), "one re-ask": (True, 2, 3),
-                    "stopped at the bound": (False, 2, 2), "refusal": (False, 1, 1)}
+                    "stopped at the bound": (False, 2, 2), "refusal": (False, 1, 1),
+                    # A31: an ask makes no summary call, and is never asked again.
+                    "an ask": (False, 1, 1), "an ask with one file": (False, 1, 1),
+                    "an ask alone": (False, 1, 1), "an ask after a re-ask": (False, 2, 2)}
+        both = ["tests/test_count.py", "timer/count.py"]
+        left = {"happy path": ("workspace", both), "one re-ask": ("workspace", both), "an ask": ("attempt", both),
+                "an ask with one file": ("attempt", both[1:]), "an ask after a re-ask": ("attempt", both)}
         for name, answers in SCENARIOS.items():
             with self.subTest(scenario=name):
                 told = self._told(answers, "plain")
                 self.assertEqual((told["ok"], told["coder"][2], len(told["requests"])), expected[name])
                 self.assertEqual(told["gate"] is not None, told["ok"])
-                self.assertEqual(sorted(told["files"]) if told["ok"] else told["files"],
-                                 ["tests/test_count.py", "timer/count.py"] if told["ok"] else {})
+                self.assertEqual(told["asked"], name.startswith("an ask"))
+                folder, files = left.get(name, ("", []))
+                self.assertEqual(sorted(told["files"]), [f"{folder}/{file}" for file in files])
 
 
 class ThePlainRunner(Runners):

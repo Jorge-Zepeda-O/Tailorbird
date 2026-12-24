@@ -29,7 +29,7 @@ class PipelineError(RuntimeError):
 
 @dataclass(frozen=True)
 class PipelineRun:
-    """`gate` and `summary` are set only when the coder's files were written."""
+    """`gate` and `summary` are set only when the coder's files were written, so not when it asked."""
 
     brief: Brief
     facts: Consequences
@@ -41,11 +41,15 @@ class PipelineRun:
     def ok(self) -> bool:
         return self.summary is not None
 
+    @property
+    def asked(self) -> bool:
+        return self.coded.asked
+
 
 def run_pipeline(plan: Plan, node_id: str, workspace: Path, provider: Provider,
                  coder: CoderSettings, synth: SynthSettings, runner: str = "plain",
                  source: Path | None = None) -> PipelineRun:
-    """Run one node through every stage. Stops after the coder if its files were not written.
+    """Run one node through every stage. Stops after the coder if its files were not written: it failed, or it asked.
 
     With `source`, the brief carries the interfaces of the files the node builds on (A12).
     """
