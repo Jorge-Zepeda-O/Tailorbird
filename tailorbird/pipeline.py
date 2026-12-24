@@ -72,7 +72,7 @@ def _run_plain(plan: Plan, node_id: str, workspace: Path, provider: Provider,
     coded = run_coder(brief, provider, workspace, coder)
     if not coded.ok:
         return PipelineRun(brief, facts, coded, None, None)
-    gate = manual_gate(plan, node_id, workspace)
+    gate = manual_gate(plan, node_id, workspace, brief.existing)
     return PipelineRun(brief, facts, coded, gate, synthesize(plan, brief, coded, gate, facts, provider, synth))
 
 

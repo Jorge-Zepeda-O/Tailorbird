@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from weaver import Plan
 
 from tailorbird.brief import Brief
-from tailorbird.coder import CoderResult
+from tailorbird.coder import CoderResult, changes
 from tailorbird.consequences import Consequences
 from tailorbird.gate import GateReport
 from tailorbird.provider import Provider, Request, Usage
@@ -81,7 +81,10 @@ def synthesize(plan: Plan, brief: Brief, coded: CoderResult, gate: GateReport,
     if not coded.ok or coded.workspace is None:
         raise SynthError(f"the coder wrote nothing for {brief.id}, so there is nothing to summarise")
     facts_text = _facts_text(coded, gate, facts)
-    files = "\n\n".join(f"--- {path} ---\n{(coded.workspace / path).read_text(encoding='utf-8')}"
+    diffs = {path: diff for path, diff in changes(brief, coded).items()
+             if path in {file.path for file in brief.existing}}  # an edited file: the change, not the whole
+    files = "\n\n".join(f"--- {path} (existed; what changed) ---\n{diffs[path]}" if path in diffs else
+                        f"--- {path} ---\n{(coded.workspace / path).read_text(encoding='utf-8')}"
                         for path in coded.written)
     response = provider.complete(Request(
         model=settings.model, system=SYSTEM,

@@ -12,6 +12,7 @@ Everything here is made up: the plan, the prices, the answers.
 """
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -722,8 +723,8 @@ class LiveRun(Cli):
         source = self.home / "source"
         (source / "timer").mkdir(parents=True)
         (source / "timer" / "clock.py").write_text("def tick(): ...\n", encoding="utf-8")
-        (source / "timer" / "count.py").write_text("made_up_body = 1\n", encoding="utf-8")
-        self.replies = [(200, GOOD), (200, PROSE)]
+        (source / "timer" / "count.py").write_text("made_up_body = 1\n    return 0\n", encoding="utf-8")
+        self.replies = [(200, SendFiles.EDIT), (200, PROSE)]
         code, _, stderr = self._main("--live", "--source", str(source))
         self.assertEqual((code, self.sent, self._events()), (2, [], []), stderr)
         code, _, stderr = self._main("--live", "--source", str(source), "--send-files")
@@ -890,7 +891,10 @@ class Source(Cli):
 class SendFiles(Cli):
     """A35: a declared file that exists in --source makes the run an edit, and it goes out only when told so."""
 
-    OLD = "def count():\n    return old_body\n"
+    OLD = ("def count():\n    return 0\n" + "".join(f"\n\ndef other_{n}():\n    pass\n" for n in range(3))
+           + "\n\nold_body = 1\n")
+    EDIT = ("=== EDIT: timer/count.py ===\n=== FIND ===\n    return 0\n=== REPLACE ===\n    return new_body\n"
+            "=== END EDIT ===\n=== FILE: tests/test_count.py ===\nimport unittest\n=== END FILE ===\n")
 
     def setUp(self) -> None:
         super().setUp()
@@ -915,14 +919,14 @@ class SendFiles(Cli):
 
     # -- with it: whole in the prompt, and on record in gate.txt -- #
     def test_sent_and_recorded(self) -> None:
-        code, _, stderr = self._fake((GOOD, PROSE), *self.args, "--send-files")
+        code, _, stderr = self._fake((self.EDIT, PROSE), *self.args, "--send-files")
         self.assertEqual(code, 0, stderr)
         self.assertIn(self.OLD, self.asked[0].prompt)
         gate = (self.out / "gate.txt").read_text(encoding="utf-8")
         self.assertIn(f"SENT WHOLE to the model, bodies included:\n- timer/count.py ({len(self.OLD)} bytes)", gate)
 
     def test_an_ask_records_it_too(self) -> None:
-        code, _, stderr = self._fake((GOOD + ASK,), *self.args, "--send-files")
+        code, _, stderr = self._fake((self.EDIT + ASK,), *self.args, "--send-files")
         self.assertEqual(code, 4, stderr)
         self.assertIn("SENT WHOLE", (self.out / "questions.txt").read_text(encoding="utf-8"))
 
@@ -932,10 +936,45 @@ class SendFiles(Cli):
         self.assertEqual(code, 0, stderr)
         self.assertNotIn("SENT WHOLE", (self.out / "gate.txt").read_text(encoding="utf-8"))
 
-    # -- the summary call is about the new files: the old ones do not go out a second time -- #
-    def test_the_summary_does_not_get_the_old_file(self) -> None:
-        self._fake((GOOD, PROSE), *self.args, "--send-files")
-        self.assertNotIn("old_body", self.asked[1].prompt)
+    # -- the summary call is about the change: it gets the diff, not the file a second time -- #
+    def test_the_summary_gets_the_change_and_not_the_whole_file(self) -> None:
+        self._fake((self.EDIT, PROSE), *self.args, "--send-files")
+        prompt = self.asked[1].prompt
+        self.assertIn("-    return 0\n+    return new_body\n", prompt)
+        self.assertNotIn("old_body", prompt)
+        self.assertIn("--- tests/test_count.py ---\nimport unittest\n", prompt)
+
+    def _bytes(self, folder: Path) -> dict:
+        return {str(p.relative_to(folder)): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
+
+    # -- A36: the source is left alone, and changes.diff applied to it gives the workspace -- #
+    def test_the_diff_takes_the_source_to_the_workspace(self) -> None:
+        before = self._bytes(self.source)
+        code, stdout, stderr = self._fake((self.EDIT, PROSE), *self.args, "--send-files")
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(self._bytes(self.source), before)
+        diff = self.out / "changes.diff"
+        self.assertIn(str(diff), stdout)
+        workspace = self._bytes(self.out / "workspace")
+        self.assertIn(b"return new_body", workspace["timer/count.py"])
+        self.assertIn(b"old_body = 1", workspace["timer/count.py"])
+        applied = subprocess.run(["git", "apply", str(diff)], cwd=self.source, capture_output=True, timeout=30)
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        self.assertEqual(self._bytes(self.source), {**before, **workspace})
+
+    def test_the_gate_holds_the_hash_of_the_version_edited(self) -> None:
+        self._fake((self.EDIT, PROSE), *self.args, "--send-files")
+        digest = hashlib.sha256((self.source / "timer" / "count.py").read_bytes()).hexdigest()
+        self.assertIn(digest, (self.out / "gate.txt").read_text(encoding="utf-8"))
+
+    def test_a_run_of_new_files_leaves_no_diff(self) -> None:
+        self._fake((GOOD, PROSE))
+        self.assertFalse((self.out / "changes.diff").exists())
+
+    # -- the preview shows the instructions the run would send, the edit rules included -- #
+    def test_dry_run_shows_the_edit_instructions(self) -> None:
+        self.assertIn(coder.SYSTEM + coder.EDITING, self._main("--dry-run", *self.args)[1])
+        self.assertNotIn("=== END EDIT ===", self._main("--dry-run")[1])
 
     # -- a dry run stays on the machine, so it needs no consent; it lists what a run would send -- #
     def test_dry_run_lists(self) -> None:

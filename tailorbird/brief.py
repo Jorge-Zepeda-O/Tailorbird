@@ -6,6 +6,7 @@ asked to interpret, so everything in it comes straight from the plan.
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 
 from weaver import Node, Plan
@@ -49,6 +50,15 @@ class Existing:
     def size(self) -> int:
         """In bytes, as on disk."""
         return len(self.text.encode("utf-8"))
+
+    @property
+    def sha256(self) -> str:
+        return hashlib.sha256(self.text.encode("utf-8")).hexdigest()
+
+    @property
+    def blank(self) -> bool:
+        """Nothing in it that an edit could find, so it is written whole."""
+        return not self.text.strip()
 
     def as_line(self) -> str:
         return f"- {self.path} ({self.size} bytes)"

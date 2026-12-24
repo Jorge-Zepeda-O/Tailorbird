@@ -1,6 +1,7 @@
 """The manual gate: say how to verify, list what to read, and run nothing."""
 
 import builtins
+import hashlib
 import os
 import subprocess
 import sys
@@ -75,6 +76,25 @@ class Report(Workspace):
         report = _gate(_clean_plan(), "A1", self.workspace)
         self.assertEqual(report.files, ())
         self.assertEqual(report.links, ("alias.py", "door"))
+
+
+class EditedFiles(Workspace):
+    """A36: the gate names each edited file and the version the edit was made against."""
+
+    def test_the_hash_is_that_of_the_file_on_disk(self) -> None:
+        from tailorbird.brief import Existing
+        from tailorbird.gate import manual_gate
+
+        self._write("a.py")
+        old = "caf\u00e9\r\n"
+        report = manual_gate(_clean_plan(), "A1", self.workspace, (Existing("a.py", old),))
+        digest = hashlib.sha256(old.encode("utf-8")).hexdigest()
+        self.assertIn(f"- a.py (sha256 {digest})", report.as_text())
+        self.assertIn("changes.diff", report.as_text())
+        self.assertNotIn(digest, report.as_text(local=False))  # of no use to a model
+
+    def test_a_run_that_edited_nothing_says_nothing(self) -> None:
+        self.assertNotIn("EDITED", _gate(_clean_plan(), "A1", self.workspace).as_text())
 
 
 class NothingRuns(Workspace):

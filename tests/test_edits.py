@@ -1,6 +1,10 @@
 """Edit blocks: every find matches exactly once, in order, all or nothing."""
 
+import shutil
+import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 
 OLD = "def a():\n    return 1\n\n\ndef b():\n    return 2\n"
 
@@ -164,6 +168,59 @@ class Refused(unittest.TestCase):
         self.assertEqual(len(done.problems), 2)
         self.assertIn("edit 1", done.problems[0])
         self.assertIn("edit 3", done.problems[1])
+
+
+class Diffs(unittest.TestCase):
+    """A diff that the ordinary tools apply, and that gives the new file byte for byte."""
+
+    ROWS = {
+        "a changed line": ("a\nb\nc\n", "a\nx\nc\n"),
+        "two places far apart": ("".join(f"{n}\n" for n in range(40)), "x\n" + "".join(f"{n}\n" for n in range(1, 39))),
+        "windows endings": ("a\r\nb\r\nc\r\n", "a\r\nx\r\nc\r\n"),
+        "no final newline, before and after": ("a\nb", "a\nx"),
+        "no final newline, untouched": ("a\nb", "x\nb"),
+        "other separators": ("a\x0cb\u2028c\nd\n", "a\x0cb\u2028c\ne\n"),
+        "emptied": ("a\nb\n", ""),
+        "an empty file filled": ("", "a\nb\n"),
+        "a new file": (None, "a\nb"),
+        "a new empty file": (None, ""),
+        "lines that look like a diff": ("-- a\n++ b\n", "-- x\n++ b\n@@ c\n"),
+    }
+
+    def _applies(self, *command: str, skip=()) -> None:
+        from tailorbird.edits import file_diff
+
+        if shutil.which(command[0]) is None:
+            self.skipTest(f"{command[0]} is not installed")
+        for path in ("pkg/a.py", "with space/\u00e9.txt"):
+            for name, (old, new) in self.ROWS.items():
+                if (name, path) in skip:
+                    continue
+                with self.subTest(name, path=path), tempfile.TemporaryDirectory() as folder:
+                    target = Path(folder) / path
+                    target.parent.mkdir()
+                    if old is not None:
+                        target.write_bytes(old.encode("utf-8"))
+                    done = subprocess.run([*command], cwd=folder, input=file_diff(path, old, new).encode("utf-8"),
+                                          capture_output=True, timeout=30)
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    self.assertEqual(target.read_bytes(), new.encode("utf-8"))
+
+    def test_git_applies_it(self) -> None:
+        self._applies("git", "apply", "-")
+
+    def test_patch_applies_it(self) -> None:
+        # The one thing it cannot do, with git's own diffs either: such a file has no line to read its name from.
+        self._applies("patch", "-p1", "--binary", "--silent", skip={("a new empty file", "with space/\u00e9.txt")})
+
+    def test_only_what_changed_and_three_lines_around_it(self) -> None:
+        from tailorbird.edits import file_diff
+
+        old = "".join(f"line{n}\n" for n in range(20))
+        text = file_diff("a.py", old, old.replace("line10\n", "new\n"))
+        self.assertIn("\n-line10\n+new\n", text)
+        self.assertIn(" line7\n", text)
+        self.assertNotIn("line6", text)
 
 
 if __name__ == "__main__":

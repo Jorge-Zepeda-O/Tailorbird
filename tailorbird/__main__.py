@@ -29,7 +29,7 @@ from tailorbird.boundary import (BoundaryError, BoundaryRefused, GuardedProvider
                                  hidden_characters, hidden_in_workspace, load_patterns, scan_request,
                                  scan_workspace)
 from tailorbird.brief import Brief, BriefError
-from tailorbird.coder import MAX_ATTEMPTS, SYSTEM as CODER_SYSTEM, CoderError, ask, check_start
+from tailorbird.coder import MAX_ATTEMPTS, CoderError, ask, changes, check_start
 from tailorbird.config import Config, ConfigError, load_config
 from tailorbird.consequences import ConsequencesError, compute_consequences
 from tailorbird.gate import GateError, plan_checks
@@ -263,6 +263,8 @@ def _execute(plan: Plan, brief: Brief, out: Path, config: Config, runner: str, p
     _write(out / "gate.txt", run.gate.as_text() + _sent_section(run.brief) + _boundary_section(crossed, patterns)
            + _hidden_section(hidden))
     _write(out / "summary.txt", summary)
+    if run.brief.existing:
+        _write(out / "changes.diff", "".join(changes(run.brief, run.coded).values()))
     if own_ledger:
         _keep(ledger, out)
     calls = provider.passed
@@ -275,6 +277,8 @@ def _execute(plan: Plan, brief: Brief, out: Path, config: Config, runner: str, p
           f"(runner: {runner}, {calls} model call{'s' * (calls != 1)}, {mode})\n"
           f"READ FIRST: {out / 'gate.txt'}  (nothing in the workspace has been run)\n"
           f"summary: {out / 'summary.txt'}\n"
+          + (f"changes: {out / 'changes.diff'}  (the edits and the new files, against --source)\n"
+             if run.brief.existing else "") +
           f"{shown}")
     return 0
 
@@ -408,7 +412,7 @@ def _dry_run(brief: Brief, first: Request, config: Config, runner: str, send_fil
     print(f"tailorbird: DRY RUN for {brief.id} {brief.title} (runner: {runner}): "
           f"no model is asked and nothing is written.\n\n{whole_files}"
           f"CALL 1 of at most {MAX_ATTEMPTS + 1}: the coder, model {first.model}\n"
-          f"--- system ---\n{CODER_SYSTEM}\n--- prompt ---\n{first.prompt}\n--- end ---\n"
+          f"--- system ---\n{first.system}\n--- prompt ---\n{first.prompt}\n--- end ---\n"
           f"Later calls (a re-ask, the summary) are built from the answers, so they cannot be shown before a run.\n\n"
           f"WORST-CASE COST, at the price of {first.model} as of {coder_price.as_of} ({coder_price.source}):\n"
           f"  first call: {_usd(worst_case_usd(first, coder_price))}"

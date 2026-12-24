@@ -386,6 +386,122 @@ class Questions(Stage):
                 self.assertIn(expected, system)
 
 
+def _edit(path="timer/count.py", find="    return 1\n", replace="    return 2\n") -> str:
+    return f"=== EDIT: {path} ===\n=== FIND ===\n{find}=== REPLACE ===\n{replace}=== END EDIT ===\n"
+
+
+class Edits(Stage):
+    """A36: a file that exists takes edit blocks and comes back finished; a new one takes a file block."""
+
+    OLD = "def count():\r\n    return 1"  # its own line endings, and no newline at the end
+
+    def _edit_brief(self, **existing):
+        from dataclasses import replace
+
+        from tailorbird.brief import Existing
+
+        files = existing or {"timer/count.py": self.OLD}
+        return replace(_brief(), existing=tuple(Existing(path, text) for path, text in files.items()))
+
+    def _check(self, answer, brief=None):
+        from tailorbird.coder import check
+
+        return check(brief or self._edit_brief(), Response(answer, Usage(1, 1, 0)))
+
+    def test_the_finished_files_are_written(self) -> None:
+        result = self._run(_edit() + _block("tests/test_count.py"), brief=self._edit_brief())
+        self.assertEqual((result.ok, result.problems, result.written), (True, (), DECLARED))
+        self.assertEqual((self.workspace / "timer/count.py").read_bytes(), b"def count():\r\n    return 2")
+        self.assertEqual((self.workspace / "tests/test_count.py").read_text(), "x = 1\n")
+
+    def test_edits_of_one_file_apply_in_order_wherever_they_stand(self) -> None:
+        answer = (_edit(replace="    return 5\n") + _block("tests/test_count.py")
+                  + _edit(find="    return 5\n", replace="    return 6\n"))
+        self._run(answer, brief=self._edit_brief())
+        self.assertEqual((self.workspace / "timer/count.py").read_bytes(), b"def count():\r\n    return 6")
+
+    def test_the_wrong_kind_of_block_is_a_named_problem(self) -> None:
+        new = _block("tests/test_count.py")
+        blank = self._edit_brief(**{"timer/count.py": "\n"})
+        rows = {
+            "a whole file for one that exists": (_block("timer/count.py") + new, None,
+                                                 "'timer/count.py' exists already"),
+            "an edit of a new file": (_edit() + _edit("tests/test_count.py"), None,
+                                      "nothing to edit in 'tests/test_count.py'"),
+            "an edit of a file that is empty": (_edit() + new, blank, "nothing to edit in 'timer/count.py'"),
+            "both kinds for one file": (_edit() + _block("timer/count.py") + new, None,
+                                        "'timer/count.py' exists already"),
+            "an edit in a run that changes nothing": (_good() + _edit(), _brief(), "nothing to edit in"),
+        }
+        for name, (answer, brief, expected) in rows.items():
+            with self.subTest(name):
+                (problem,) = self._check(answer, brief).problems
+                self.assertIn(expected, problem)
+
+    def test_an_empty_file_that_exists_is_written_whole(self) -> None:
+        self.assertEqual(self._check(_good(), self._edit_brief(**{"timer/count.py": ""})).problems, ())
+
+    def test_what_is_wrong_with_an_edit_is_named(self) -> None:
+        new = _block("tests/test_count.py")
+        for name, answer, expected in (
+                ("no match", _edit(find="nope\n") + new, "edit 1 of 'timer/count.py' matches 0 times"),
+                ("never closed", new + _edit().replace("=== END EDIT ===\n", ""), "has no END EDIT line"),
+                ("cut off by a file", _edit().replace("=== END EDIT ===\n", "") + new, "has no END EDIT line"),
+                ("undeclared", _edit() + _edit("other.py") + new, "'other.py' is not among the declared files"),
+                ("leaves the workspace", _edit() + _edit("../x.py") + new, "'../x.py' leaves the workspace"),
+                ("no path", _edit() + _edit("") + new, "an edit block has no path"),
+                ("no EDIT line", _edit() + _edit().split("\n", 1)[1] + new, "outside an edit block"),
+                ("existing file left out", new, "declared file 'timer/count.py' is missing"),
+                ("new file left out", _edit(), "declared file 'tests/test_count.py' is missing")):
+            with self.subTest(name):
+                (problem,) = self._check(answer).problems
+                self.assertIn(expected, problem)
+
+    def test_an_edit_inside_a_file_never_ends_up_as_file_content(self) -> None:
+        for inside in (_edit(), "=== EDIT: timer/count.py ===\n", "=== FIND ===\n", "=== REPLACE ===\n",
+                       "=== END EDIT ===\n"):
+            with self.subTest(inside=inside[:20]):
+                answer = _edit() + _block("tests/test_count.py", f"x = 1\n{inside}")
+                self.assertIn("file 'tests/test_count.py' has no END FILE line", self._check(answer).problems)
+
+    def test_a_failed_edit_is_asked_again_once_against_the_files_as_shown(self) -> None:
+        bad, good = _edit(find="nope\n") + _block("tests/test_count.py"), _edit() + _block("tests/test_count.py")
+        result = self._run(bad, good, brief=self._edit_brief())
+        self.assertEqual((result.ok, result.attempts), (True, 2))
+        prompt = self.provider.requests[1].prompt
+        self.assertIn("edit 1 of 'timer/count.py' matches 0 times", prompt)
+        self.assertIn("Answer again with every edit and every file in full", prompt)
+        self.assertIn("None of your edits was applied", prompt)
+        result = self._run(bad, bad, brief=self._edit_brief(), workspace=self.home / "run2")
+        self.assertEqual((result.ok, result.attempts, (self.home / "run2").exists()), (False, 2, False))
+
+    def test_the_reask_of_a_plain_draft_speaks_of_no_edit(self) -> None:
+        self._run("nothing", _good())
+        self.assertNotIn("edit", self.provider.requests[1].prompt)
+
+    def test_an_edit_run_may_ask(self) -> None:
+        result = self._run(_edit() + _question(), brief=self._edit_brief())
+        self.assertEqual((result.asked, result.workspace, result.attempted), (True, None, ("timer/count.py",)))
+        self.assertEqual((self.home / "attempt/timer/count.py").read_bytes(), b"def count():\r\n    return 2")
+
+    def test_a_bad_edit_beside_a_question_is_still_a_failed_check(self) -> None:
+        self.assertFalse(self._check(_edit(find="nope\n") + _question()).ok)
+
+    def test_only_an_edit_run_is_told_how_to_edit(self) -> None:
+        from tailorbird.coder import SYSTEM
+
+        self._run(_good())
+        self.assertEqual(self.provider.requests[0].system, SYSTEM)
+        self.assertNotIn("EDIT", SYSTEM)
+        self._run(_edit() + _block("tests/test_count.py"), brief=self._edit_brief(), workspace=self.home / "run2")
+        system = self.provider.requests[0].system
+        self.assertTrue(system.startswith(SYSTEM))
+        for expected in ("=== EDIT: path/to/file ===", "=== FIND ===", "=== REPLACE ===", "=== END EDIT ===",
+                         "exactly one place"):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, system)
+
+
 class OneAttemptPieces(Stage):
     """The pieces a runner wires together: one call, its check, the bound, the write."""
 

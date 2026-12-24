@@ -4,13 +4,14 @@
 
 Tailorbird takes one node of a [Weaver](https://github.com/Jorge-Zepeda-O/Weaver) plan and has a language model draft the code for it. Then it writes you a summary of what was built and what the change touches. The model only interprets the node's spec: everything around it is plain, deterministic code, and the facts in the summary (what depends on the node, which files it shares with other work) are computed from the plan graph, never generated.
 
-A run leaves you three things to read:
+A run leaves you these to read:
 
 | File | What it is |
 |---|---|
 | `gate.txt` | Read this first: the command that checks the drafted code, for you to run once you have read the code, and whether the drafts hold any text that doesn't show as itself. |
 | `workspace/` | The drafted files. Tailorbird never runs them. |
 | `summary.txt` | What was built, and what depends on it, straight from the plan. |
+| `changes.diff` | Only when the node changes files that already exist: what changed, ready for `git apply`. |
 
 ## What it has done so far
 
@@ -91,7 +92,15 @@ Exit codes: `0` a summary was written · `1` the run ended without one · `2` re
 2. Until you have one, set the node's status to `blocked`. Tailorbird then refuses that node and everything that builds on it.
 3. Run the node again. If the attempt was worth keeping in mind, add `--after` with the earlier run's folder. Your feedback comes along too: write it between the questions, or in a `feedback.txt` beside them.
 
-**About C and C++ projects.** A header already is an interface, so the model gets to read it as you wrote it. A `.cpp` file is only named. Tailorbird only creates files, for now, so it can't add a new source to your `CMakeLists.txt`. Let the build find new files itself, with `file(GLOB … CONFIGURE_DEPENDS)`. In an ESP-IDF component, use `SRC_DIRS` and run `idf.py reconfigure` after adding a file: without it, the build quietly leaves the new file out. Listing planned files ahead of time doesn't work, because CMake refuses a listed source that doesn't exist yet. Headers from outside the project, such as a vendor's, aren't shown, so put those calls behind a small header of your own that later nodes build on.
+**When the node changes files that already exist.** Point `--source` at a copy of the repository. If one of the node's own files is in it, the run is an edit, and three things are different:
+
+1. **The model gets that file whole, not just its interface.** So the run stops first and names each file and its size; `--send-files` says yes. `--dry-run` shows everything that would go out. This works with the plain runner only, never through LangGraph.
+2. **It answers with small edits instead of whole files.** The text of each edit has to match exactly one place in the file, and if any edit fails, nothing is written. Your line endings stay as they are.
+3. **Your copy is never touched.** The finished files land in `workspace/`, and `changes.diff` holds only what changed. Read that, then apply it with `git apply`. `gate.txt` lists the hash of each file the edits were made against, so you can tell whether yours has changed since.
+
+A file that is to be drafted from nothing has to be missing from the source copy.
+
+**About C and C++ projects.** A header already is an interface, so the model gets to read it as you wrote it. A `.cpp` file is only named, unless the node changes it. A new source has to reach the build as well: either the node lists `CMakeLists.txt` among its files and edits it, or you let the build find new files itself, with `file(GLOB … CONFIGURE_DEPENDS)`. In an ESP-IDF component, use `SRC_DIRS` and run `idf.py reconfigure` after adding a file: without it, the build quietly leaves the new file out. Listing planned files ahead of time doesn't work, because CMake refuses a listed source that doesn't exist yet. Headers from outside the project, such as a vendor's, aren't shown, so put those calls behind a small header of your own that later nodes build on.
 
 **About the key and the money.** `--live` reads the key from `TAILORBIRD_API_KEY` only, never from the provider's standard variable, so no other tool on your machine can spend it by accident. Set it for the command alone, as above, rather than exporting it: the check command in `gate.txt` runs the drafted tests, and anything running in a shell that holds the key can read it. Every live call is recorded in `~/.local/state/tailorbird/ledger.jsonl`, and the cap refuses any call whose worst case would go over the month's limit. `init-ledger` creates that ledger once; a live run never does, so a ledger that was deleted or lost can't quietly start the month again at zero. A thinking budget other than 0 is refused, because on these models thinking already counts toward `max_tokens`.
 

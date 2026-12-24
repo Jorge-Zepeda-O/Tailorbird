@@ -9,6 +9,10 @@ An answer may also ask: up to three questions, beside a best attempt that may be
 incomplete. That is neither a draft nor a failure. It is not asked again, and
 its files go into `attempt/`, beside the workspace that is never made.
 
+A file the brief shows as existing is answered with edit blocks, a new one with a
+file block. Edits are applied here, to the brief's own copy of the text, so what is
+written is always a finished file and the source is never touched (A36).
+
 The stage comes in pieces a runner can wire: `check_start`, `ask`, `check`,
 `may_reask` and `settle`. `run_coder` is those pieces in a plain loop.
 """
@@ -21,12 +25,15 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from tailorbird.brief import Brief
+from tailorbird.edits import FIND_LINE, REPLACE_LINE, EditBlock, apply_edits, file_diff
 from tailorbird.provider import Provider, Request, Response, Usage
 
 MAX_ATTEMPTS = 2
 MAX_QUESTIONS = 3
 _FILE_LINE = re.compile(r"^=== FILE:(.*)===$")
 _END_LINE = "=== END FILE ==="
+_EDIT_LINE = re.compile(r"^=== EDIT:(.*)===$")
+_END_EDIT_LINE = "=== END EDIT ==="
 _QUESTION_LINE = "=== QUESTION ==="
 _END_QUESTION_LINE = "=== END QUESTION ==="
 _PARTS = ("SPEC", "READINGS", "TAKEN", "FILES")
@@ -56,6 +63,21 @@ FILES: (which of the files to write depend on it, separated by commas)
 {_END_QUESTION_LINE}
 
 Write your best attempt at the files as well, following the readings you took. Only when you ask may a file be left out."""
+
+# Added only when files exist already, so that the instructions of a plain draft stay as they were measured.
+EDITING = f"""
+
+Some of the files to write exist already: they are listed as such and shown whole. Do not write those again. Change each of them with edit blocks instead, each in exactly this form:
+
+=== EDIT: path/to/file ===
+{FIND_LINE}
+(whole lines of the file as it is now, copied exactly)
+{REPLACE_LINE}
+(the lines that take their place)
+{_END_EDIT_LINE}
+
+Each block holds one FIND part and one REPLACE part; use another block for another place. The FIND part must match exactly one place in the file, so quote as many neighbouring lines as that takes. To add lines, quote a line beside them and repeat it in the REPLACE part. An empty REPLACE part removes the lines. Several edits of one file are applied in the order given, each to the result of the one before.
+Edit every file that is listed as existing, and leave alone whatever the spec does not ask you to change. A new file, or one that exists but is empty, takes a file block as above."""
 
 
 class CoderError(ValueError):
@@ -122,8 +144,18 @@ class _RawQuestion:
 
 
 @dataclass(frozen=True)
+class _Answer:
+    """The blocks of an answer as they were written, before any check."""
+
+    files: list[_Block]
+    edits: list[tuple[str, EditBlock]]
+    questions: list[_RawQuestion]
+    loose: bool  # a FIND or REPLACE line stood outside every edit block
+
+
+@dataclass(frozen=True)
 class Attempt:
-    """One answer and the verdict of its structural check."""
+    """One answer and the verdict of its structural check. `blocks` are finished files: edits are applied."""
 
     response: Response
     problems: tuple[str, ...]
@@ -173,6 +205,11 @@ def may_reask(attempts: tuple[Attempt, ...]) -> bool:
     return not last.ok and not last.refused and len(attempts) < MAX_ATTEMPTS
 
 
+def system_for(brief: Brief) -> str:
+    """The instructions for this node: how to edit is explained only when there is something to edit."""
+    return SYSTEM + EDITING if brief.existing else SYSTEM
+
+
 def ask(brief: Brief, provider: Provider, settings: CoderSettings,
         previous: tuple[Attempt, ...] = ()) -> Response:
     """Exactly one call: the brief, or the re-ask that names what failed in the last answer."""
@@ -180,7 +217,7 @@ def ask(brief: Brief, provider: Provider, settings: CoderSettings,
         raise CoderError(f"node {brief.id} may not be asked again after {len(previous)} answer(s)")
     prompt = _reask(brief, previous[-1]) if previous else brief.as_text()
     return provider.complete(Request(
-        model=settings.model, system=SYSTEM, prompt=prompt, max_tokens=settings.max_tokens,
+        model=settings.model, system=system_for(brief), prompt=prompt, max_tokens=settings.max_tokens,
         thinking_budget=settings.thinking_budget, timeout_s=settings.timeout_s))
 
 
@@ -188,10 +225,32 @@ def check(brief: Brief, response: Response) -> Attempt:
     """The structural verdict on one answer. Nothing is written and nothing is run."""
     if response.stop_reason == "refusal":
         return Attempt(response, ("the model refused the request",), refused=True, blocks=())
-    blocks, raw = _parse(response.text)
-    problems = _problems(blocks, raw, brief.files, response)
-    return Attempt(response, problems, refused=False, blocks=tuple(blocks),
-                   questions=() if problems else tuple(_question(q) for q in raw))
+    answer = _parse(response.text)
+    edited, failed = _apply(answer, brief)
+    problems = _problems(answer, brief, response) + failed
+    return Attempt(response, problems, refused=False, blocks=(*answer.files, *edited),
+                   questions=() if problems else tuple(_question(q) for q in answer.questions))
+
+
+def _apply(answer: _Answer, brief: Brief) -> tuple[tuple[_Block, ...], tuple[str, ...]]:
+    """The edited files, finished, and what is wrong with the edits that did not apply."""
+    finished: list[_Block] = []
+    problems: list[str] = []
+    for file in brief.existing:
+        blocks = tuple(block for path, block in answer.edits if path == file.path)
+        if blocks and not file.blank:
+            edited = apply_edits(file.path, file.text, blocks)
+            problems += edited.problems
+            if edited.text is not None:
+                finished.append(_Block(file.path, edited.text, closed=True))
+    return tuple(finished), tuple(problems)
+
+
+def changes(brief: Brief, coded: CoderResult) -> dict[str, str]:
+    """Each written file as a diff against the source, in declared order. Applied together, they give the workspace."""
+    old = {file.path: file.text for file in brief.existing}
+    return {path: file_diff(path, old.get(path), (coded.workspace / path).read_bytes().decode("utf-8"))
+            for path in coded.written}
 
 
 def settle(brief: Brief, workspace: Path, attempts: tuple[Attempt, ...]) -> CoderResult:
@@ -218,36 +277,50 @@ def settle(brief: Brief, workspace: Path, attempts: tuple[Attempt, ...]) -> Code
                        attempt=attempt, attempted=attempted)
 
 
-def _parse(text: str) -> tuple[list[_Block], list[_RawQuestion]]:
-    """The file and question blocks of an answer. Text outside a block is dropped.
+def _parse(text: str) -> _Answer:
+    """The file, edit and question blocks of an answer. Text outside a block is dropped.
 
     A line that starts a block always starts one, even inside another block. The block it cuts off counts
     as never closed, so a question in the middle of a file is a failed check and never file content.
     """
-    blocks: list[_Block] = []
+    files: list[_Block] = []
+    edits: list[tuple[str, EditBlock]] = []
     questions: list[_RawQuestion] = []
-    path: str | None = None  # the open file's path
-    asking = False  # a question is open
+    loose = False
+    kind = path = ""  # of the open block; no kind when none is open
     lines: list[str] = []
 
     def close(ended_by: str) -> None:
-        if asking:
+        if kind == "question":
             questions.append(_RawQuestion(_parts(lines), closed=ended_by == _END_QUESTION_LINE))
-        elif path is not None:
-            blocks.append(_Block(path, "".join(lines), closed=ended_by == _END_LINE))
+        elif kind == "edit":
+            edits.append((path, EditBlock("".join(lines), closed=ended_by == _END_EDIT_LINE)))
+        elif kind == "file":
+            files.append(_Block(path, "".join(lines), closed=ended_by == _END_LINE))
 
     for line in text.split("\n"):
         marker = line.rstrip("\r")
-        start = _FILE_LINE.match(marker)
-        if start or marker in (_END_LINE, _QUESTION_LINE, _END_QUESTION_LINE):
+        opened = _opened(marker)
+        misplaced = marker in (FIND_LINE, REPLACE_LINE) and kind != "edit"
+        if opened or misplaced or marker in (_END_LINE, _END_EDIT_LINE, _END_QUESTION_LINE):
             close(marker)
-            path = start.group(1).strip() if start else None
-            asking = marker == _QUESTION_LINE
+            loose = loose or misplaced
+            kind, path = opened or ("", "")
             lines = []
-        elif asking or path is not None:
+        elif kind:
             lines.append(line + "\n")
     close("")
-    return blocks, questions
+    return _Answer(files, edits, questions, loose)
+
+
+def _opened(marker: str) -> tuple[str, str] | None:
+    """The kind and the path of the block this line starts, if it starts one."""
+    if marker == _QUESTION_LINE:
+        return "question", ""
+    for kind, start in (("file", _FILE_LINE.match(marker)), ("edit", _EDIT_LINE.match(marker))):
+        if start:
+            return kind, start.group(1).strip()
+    return None
 
 
 def _parts(lines: list[str]) -> tuple[tuple[str, tuple[str, ...]], ...]:
@@ -286,14 +359,16 @@ def _named_files(raw: _RawQuestion) -> tuple[str, ...]:
     return tuple(name for name in names if name)
 
 
-def _problems(blocks: list[_Block], questions: list[_RawQuestion], declared: tuple[str, ...],
-              response: Response) -> tuple[str, ...]:
-    """Every structural failure of an answer, each naming the exact item."""
+def _problems(answer: _Answer, brief: Brief, response: Response) -> tuple[str, ...]:
+    """Every structural failure of an answer but those of the edits themselves, each naming the exact item."""
+    blocks, questions, declared = answer.files, answer.questions, brief.files
+    to_edit = {file.path for file in brief.existing if not file.blank}
+    edited = tuple(dict.fromkeys(path for path, _ in answer.edits))
     found: list[str] = []
     if response.stop_reason == "max_tokens":
         found.append("the answer was cut off at the output limit")
-    if not blocks and not questions:
-        found.append("the answer holds no file block")
+    if not blocks and not questions and not edited:
+        found.append("the answer holds no file block" + " and no edit block" * bool(to_edit))
     counts = Counter(block.path for block in blocks)
     for path, count in counts.items():
         problem = _path_problem(path, declared)
@@ -301,10 +376,21 @@ def _problems(blocks: list[_Block], questions: list[_RawQuestion], declared: tup
             found.append(problem)
         elif count > 1:
             found.append(f"path {path!r} appears {count} times")
+        elif path in to_edit:
+            found.append(f"file {path!r} exists already: change it with edit blocks, not with a file block")
+    for path in edited:
+        problem = _path_problem(path, declared) if path else "an edit block has no path"
+        if problem:
+            found.append(problem)
+        elif path not in to_edit:
+            found.append(f"there is nothing to edit in {path!r}: write it whole, with a file block")
+    if answer.loose:
+        found.append("a FIND or REPLACE line stands outside an edit block")
     found += [f"file {block.path!r} has no END FILE line" for block in blocks
               if not block.closed and block.path]
     if not questions:  # an attempt beside a question may be incomplete
-        found += [f"declared file {path!r} is missing" for path in declared if path not in counts]
+        found += [f"declared file {path!r} is missing" for path in declared
+                  if path not in counts and path not in edited]
     if len(questions) > MAX_QUESTIONS:
         found.append(f"the answer holds {len(questions)} questions; at most {MAX_QUESTIONS} are allowed")
     for number, question in enumerate(questions, start=1):
@@ -343,11 +429,13 @@ def _path_problem(path: str, declared: tuple[str, ...]) -> str | None:
 
 def _reask(brief: Brief, last: Attempt) -> str:
     listed = "\n".join(f"- {problem}" for problem in last.problems)
-    _, questions = _parse(last.response.text)
-    everything = "every file and every question" if questions else "every file"
+    kinds = ["every edit"] * bool(brief.existing) + ["every file"]
+    kinds += ["every question"] * bool(_parse(last.response.text).questions)
+    everything = " and ".join(filter(None, (", ".join(kinds[:-1]), kinds[-1])))
+    again = " None of your edits was applied: they must fit the files as shown above." if brief.existing else ""
     return (f"{brief.as_text()}\nYOUR PREVIOUS ANSWER:\n{last.response.text}\n\n"
             f"IT FAILED THESE CHECKS:\n{listed}\n\n"
-            f"Answer again with {everything} in full, fixing exactly these items.")
+            f"Answer again with {everything} in full, fixing exactly these items.{again}")
 
 
 def _write(workspace: Path, declared: tuple[str, ...], blocks: tuple[_Block, ...]) -> None:

@@ -16,6 +16,8 @@ from weaver import Plan
 from weaver.checks import findings
 from weaver.model import acknowledgement_report, overlaps
 
+from tailorbird.brief import Existing
+
 
 class GateError(ValueError):
     """There is nothing here the gate can report on."""
@@ -32,6 +34,7 @@ class GateReport:
     links: tuple[str, ...]
     plan_problems: tuple[str, ...]
     plan_notes: tuple[str, ...]
+    edited: tuple[Existing, ...] = ()  # the versions the edits were made against
 
     def as_text(self, *, local: bool = True) -> str:
         """`local=False` leaves out the workspace's path, for text that goes to a model."""
@@ -43,6 +46,11 @@ class GateReport:
         if local:
             sections.append(f"WORKSPACE: {self.workspace}")
         sections.append("READ FIRST:\n" + (_bullets(self.files) or "(the workspace holds no files)"))
+        if self.edited and local:
+            sections.append("EDITED (changes.diff shows what changed), each made against this version:\n"
+                            + _bullets(tuple(f"{file.path} (sha256 {file.sha256})" for file in self.edited))
+                            + "\n(Compare with `sha256sum` on your own copy before you merge: another hash means "
+                              "the file has changed since.)")
         if self.links:
             sections.append("LINKS (not followed; look before trusting):\n" + _bullets(self.links))
         # A25: the command is the plan's, and running it runs the drafted tests too.
@@ -55,7 +63,7 @@ class GateReport:
         return "\n\n".join(sections) + "\n"
 
 
-def manual_gate(plan: Plan, node_id: str, workspace: Path) -> GateReport:
+def manual_gate(plan: Plan, node_id: str, workspace: Path, edited: tuple[Existing, ...] = ()) -> GateReport:
     """Report on one node's workspace without touching what is inside the files."""
     try:
         node = plan.node(node_id)
@@ -67,7 +75,7 @@ def manual_gate(plan: Plan, node_id: str, workspace: Path) -> GateReport:
     files, links = _names(workspace)
     problems, notes = plan_checks(plan)
     return GateReport(node_id=node.id, workspace=workspace, verify=node.verify.strip(),
-                      files=files, links=links, plan_problems=problems, plan_notes=notes)
+                      files=files, links=links, plan_problems=problems, plan_notes=notes, edited=edited)
 
 
 def _names(workspace: Path) -> tuple[tuple[str, ...], tuple[str, ...]]:

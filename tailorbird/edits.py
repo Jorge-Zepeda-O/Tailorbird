@@ -10,6 +10,7 @@ read from the file and kept. Pure text work: nothing is read from disk, written 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from difflib import unified_diff
 
 FIND_LINE = "=== FIND ==="
 REPLACE_LINE = "=== REPLACE ==="
@@ -88,6 +89,16 @@ def _parts(block: EditBlock) -> tuple[list[str], list[str]]:
         raise _BadBlock("must hold one FIND part and then one REPLACE part, and nothing before them")
     middle = texts.index(REPLACE_LINE)
     return texts[texts.index(FIND_LINE) + 1:middle], texts[middle + 1:]
+
+
+def file_diff(path: str, old: str | None, new: str) -> str:
+    """One file's change as a git-style unified diff; `old` is None for a new file."""
+    head = f"diff --git a/{path} b/{path}\n" + ("new file mode 100644\n" if old is None else "")
+    before, after = (["".join((line.text, line.end)) for line in _lines(text or "")] for text in (old, new))
+    tab = "\t" * (" " in path)  # ends a name that holds a space, as git and patch expect
+    names = ("/dev/null" if old is None else f"a/{path}{tab}", f"b/{path}{tab}")
+    return head + "".join(line if line.endswith("\n") else f"{line}\n\\ No newline at end of file\n"
+                          for line in unified_diff(before, after, *names))
 
 
 def _lines(text: str) -> list[_Line]:
