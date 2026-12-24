@@ -1,6 +1,6 @@
 # Tailorbird
 
-**Version 0.1 — a prototype, run locally.**
+**Version 0.2 — a prototype, run locally. New: it drafts C++ as well as Python.**
 
 Tailorbird takes one node of a [Weaver](https://github.com/Jorge-Zepeda-O/Weaver) plan and has a language model draft the code for it. Then it writes you a summary of what was built and what the change touches. The model only interprets the node's spec: everything around it is plain, deterministic code, and the facts in the summary (what depends on the node, which files it shares with other work) are computed from the plan graph, never generated.
 
@@ -18,7 +18,11 @@ Its first real job was a node of Weaver's own plan: a small statistics module, w
 
 To see how good the draft was, 17 bugs were planted in it one at a time, and its own tests had to catch them. They caught 12. A larger model, working inside the whole repository, built the same module and its tests caught 15 of the same 17. The biggest gap came from context rather than the model: the brief had shortened a vocabulary the module needed. Now the brief shows constants whole up to 1,024 characters.
 
-That's one node, so it's a first data point, not a benchmark.
+Its second job was in C++: a rolling average over the last few sensor readings, on a small made-up project. This time everything that would judge the draft was written before the draft existed: a test of the spec, and 17 planted bugs of a different kind. Haiku took two calls and about half a cent. The code passed both its own test and the prepared one, and its test caught all 17 bugs. Its rounding was then checked over some 226,000 averages, and every one was right.
+
+Don't compare 17 with 12, though: the bugs were different, and the second spec spelled out nearly every rule. That's also the best tip so far. **The more exact the node, the better the draft.** Tailorbird is built for small, very specific pieces of work, and a node that leaves things open is better settled in the plan first.
+
+Two nodes are two data points, not a benchmark.
 
 ## The promises it keeps
 
@@ -35,6 +39,7 @@ That's one node, so it's a first data point, not a benchmark.
 - **The Anthropic SDK and LangGraph,** at the exact versions in `constraints.txt`. (Constraints rather than requirements: it pins both, and everything they bring along.)
 - **A boundary list.** Without one, Tailorbird won't run (see below).
 - **An Anthropic API key** in `TAILORBIRD_API_KEY`, for live runs only.
+- **CMake and g++,** only for the two tests that build real C++. Without them, those tests are skipped and say so.
 
 Tested with Python 3.12, the Anthropic SDK 2.20.0 and LangGraph 1.2.25.
 
@@ -78,7 +83,7 @@ Exit codes: `0` a summary was written · `1` the run ended without one · `2` re
 | `--allowed-handles FILE` | Cross-project handles such as `other:D-22` are refused, since they point into another project's private documents. List the few that may pass, one per line. Repeatable, and joined with the config's `allowed_handles`. |
 | `--runner plain\|langgraph` | `plain` by default. The LangGraph runner refuses to run while its tracing is switched on, since tracing would send each step to an outside service. |
 
-**About C and C++ projects.** Tailorbird only creates files, so it can't add a new source to your `CMakeLists.txt`. Let the build find new files itself, with `file(GLOB … CONFIGURE_DEPENDS)`. In an ESP-IDF component, use `SRC_DIRS` and run `idf.py reconfigure` after adding a file: without it, the build quietly leaves the new file out. Listing planned files ahead of time doesn't work, because CMake refuses a listed source that doesn't exist yet. Headers from outside the project, such as a vendor's, aren't shown, so put those calls behind a small header of your own that later nodes build on.
+**About C and C++ projects.** A header already is an interface, so the model gets to read it as you wrote it. A `.cpp` file is only named. Tailorbird only creates files, for now, so it can't add a new source to your `CMakeLists.txt`. Let the build find new files itself, with `file(GLOB … CONFIGURE_DEPENDS)`. In an ESP-IDF component, use `SRC_DIRS` and run `idf.py reconfigure` after adding a file: without it, the build quietly leaves the new file out. Listing planned files ahead of time doesn't work, because CMake refuses a listed source that doesn't exist yet. Headers from outside the project, such as a vendor's, aren't shown, so put those calls behind a small header of your own that later nodes build on.
 
 **About the key and the money.** `--live` reads the key from `TAILORBIRD_API_KEY` only, never from the provider's standard variable, so no other tool on your machine can spend it by accident. Set it for the command alone, as above, rather than exporting it: the check command in `gate.txt` runs the drafted tests, and anything running in a shell that holds the key can read it. Every live call is recorded in `~/.local/state/tailorbird/ledger.jsonl`, and the cap refuses any call whose worst case would go over the month's limit. `init-ledger` creates that ledger once; a live run never does, so a ledger that was deleted or lost can't quietly start the month again at zero. A thinking budget other than 0 is refused, because on these models thinking already counts toward `max_tokens`.
 
@@ -88,9 +93,11 @@ Exit codes: `0` a summary was written · `1` the run ended without one · `2` re
 
 ## How it's tested
 
-There are 382 tests, and none of them call a model: the live provider is tested against a stub of the API. Each part's tests went through mutation testing, where plausible bugs are planted one at a time to check that the tests catch them. Before v0.1.0 the whole suite was attacked again on purpose, asking what code could pass every test and still be wrong. Every gap that turned up got a test that is shown to catch it.
+There are 395 tests, and none of them call a model: the live provider is tested against a stub of the API. Each part's tests went through mutation testing, where plausible bugs are planted one at a time to check that the tests catch them. Before v0.1.0 the whole suite was attacked again on purpose, asking what code could pass every test and still be wrong. Every gap that turned up got a test that is shown to catch it.
 
 Version 0.1.1 is the day-0 patch from a break-in attempt: a fresh reviewer fed it hostile plans, configs and model answers, looking for input that defeats the spend cap, the boundary check or the gate while every test still passes. Nothing broke outright. Four promises turned out weaker than stated, and they are fixed now: hidden text in drafts, a listed word in another form, a lost ledger, and the run folder's path in requests. Each fix has a test that is shown to catch the bug it closes.
+
+Version 0.2.0 adds C++. One test takes a scripted draft all the way: into a project that is already built, through CMake and g++, to a passing test. Another makes sure that a draft with a wrong signature doesn't build.
 
 ## How it's written
 
