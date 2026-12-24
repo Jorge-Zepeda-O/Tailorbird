@@ -27,7 +27,7 @@ SYSTEM = f"""You write the files for one unit of a software plan.
 
 Answer with file blocks only, one per file, in exactly this form:
 
-=== FILE: path/to/file.py ===
+=== FILE: path/to/file ===
 (the complete content of the file)
 {_END_LINE}
 

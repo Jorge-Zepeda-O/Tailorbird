@@ -81,6 +81,20 @@ class HappyPath(Stage):
             with self.subTest(marker=expected):
                 self.assertIn(expected, request.system)
 
+    # A29: the instructions reach every node, so they lean toward no language.
+    def test_the_instructions_name_no_language(self) -> None:
+        self._run(_good())
+        (request,) = self.provider.requests
+        self.assertNotRegex(request.system, r"(?i)python|c\+\+|\.(py|c|cc|cpp|h|hpp|js|ts|rs|go)\b")
+
+    def test_cpp_files_are_written_byte_for_byte(self) -> None:
+        files = {"include/lap/count.hpp": "#pragma once\nint count();\n",
+                 "src/count.cpp": '#include "lap/count.hpp"\n\nint count() { return 1 << 3; }\n',
+                 "tests/test_count.cpp": "// === not a marker ===\nint main() { return 0; }\n"}
+        result = self._run("".join(_block(p, c) for p, c in files.items()), brief=_brief(tuple(files)))
+        self.assertTrue(result.ok, result.problems)
+        self.assertEqual({p: (self.workspace / p).read_bytes().decode() for p in files}, files)
+
     def test_prose_around_the_blocks_is_ignored_and_never_written(self) -> None:
         answer = "Here you go!\n\n" + _good() + "\nHope that helps.\n"
         self.assertTrue(self._run(answer).ok)
