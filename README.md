@@ -1,6 +1,6 @@
 # Tailorbird
 
-**Version 0.2 — a prototype, run locally. New: it drafts C++ as well as Python.**
+**Version 0.3 — a prototype, run locally. New: it can ask instead of guessing, and it can edit files that already exist.**
 
 Tailorbird takes one node of a [Weaver](https://github.com/Jorge-Zepeda-O/Weaver) plan and has a language model draft the code for it. Then it writes you a summary of what was built and what the change touches. The model only interprets the node's spec: everything around it is plain, deterministic code, and the facts in the summary (what depends on the node, which files it shares with other work) are computed from the plan graph, never generated.
 
@@ -23,7 +23,16 @@ Its second job was in C++: a rolling average over the last few sensor readings, 
 
 Don't compare 17 with 12, though: the bugs were different, and the second spec spelled out nearly every rule. That's also the best tip so far. **The more exact the node, the better the draft.** Tailorbird is built for small, very specific pieces of work, and a node that leaves things open is better settled in the plan first.
 
-Two nodes are two data points, not a benchmark.
+Its third job was a whole small project, again in C++: twelve plain parts, with specs that gave the exact class. All twelve compiled on the first try, and none of their logic had to be corrected. The drafted tests were another matter. When 67 bugs were planted in some of those parts, **27 got past the tests that came with them.** Some tests checked a different rule than the one they named, some limits were tried on one side only, and a few checks could not fail at all. A thirteenth part, written against hardware libraries, never got an answer: the model spent its whole output limit on thinking, four times over.
+
+**So read the drafted tests more critically than the code.** A passing test shows that the draft agrees with itself, not that it does what your spec says. Before you rely on one, break the code on purpose and see whether the test notices.
+
+The two new abilities had a first check each:
+
+- **Asking.** Three small specs, five runs each. With the clear one it never asked. With the one that contradicted itself, and the one with a gap, it asked every time, always about the right thing.
+- **Editing.** One small change to the rolling average, in three existing files. The edits fitted on the first try, removed nothing, and passed a test written beforehand. The draft's own test caught all 13 planted bugs.
+
+These are small samples on short specs, not a benchmark.
 
 ## The promises it keeps
 
@@ -41,6 +50,8 @@ Two nodes are two data points, not a benchmark.
 - **A boundary list.** Without one, Tailorbird won't run (see below).
 - **An Anthropic API key** in `TAILORBIRD_API_KEY`, for live runs only.
 - **CMake and g++,** only for the two tests that build real C++. Without them, those tests are skipped and say so.
+
+Install these into a virtual environment, and use that environment's Python wherever `python` appears below.
 
 Tested with Python 3.12, the Anthropic SDK 2.20.0 and LangGraph 1.2.25.
 
@@ -110,11 +121,13 @@ A file that is to be drafted from nothing has to be missing from the source copy
 
 ## How it's tested
 
-There are 395 tests, and none of them call a model: the live provider is tested against a stub of the API. Each part's tests went through mutation testing, where plausible bugs are planted one at a time to check that the tests catch them. Before v0.1.0 the whole suite was attacked again on purpose, asking what code could pass every test and still be wrong. Every gap that turned up got a test that is shown to catch it.
+There are 506 tests, and none of them call a model: the live provider is tested against a stub of the API. Each part's tests went through mutation testing, where plausible bugs are planted one at a time to check that the tests catch them. Before v0.1.0 the whole suite was attacked again on purpose, asking what code could pass every test and still be wrong. Every gap that turned up got a test that is shown to catch it.
 
 Version 0.1.1 is the day-0 patch from a break-in attempt: a fresh reviewer fed it hostile plans, configs and model answers, looking for input that defeats the spend cap, the boundary check or the gate while every test still passes. Nothing broke outright. Four promises turned out weaker than stated, and they are fixed now: hidden text in drafts, a listed word in another form, a lost ledger, and the run folder's path in requests. Each fix has a test that is shown to catch the bug it closes.
 
 Version 0.2.0 adds C++. One test takes a scripted draft all the way: into a project that is already built, through CMake and g++, to a passing test. Another makes sure that a draft with a wrong signature doesn't build.
+
+Version 0.3.0 adds questions and edits. The diff of an edit run is applied with both `git apply` and `patch`, and has to give the finished files byte for byte.
 
 ## How it's written
 
